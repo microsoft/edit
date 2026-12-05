@@ -1,40 +1,85 @@
 #[display_name = "Ruby"]
+#[path = "**/*.gemspec"]
+#[path = "**/*.rake"]
 #[path = "**/*.rb"]
+#[path = "**/*.ru"]
+#[path = "**/Gemfile"]
+#[path = "**/Rakefile"]
 pub fn ruby() {
+    if /=begin\>.*/ {
+        loop {
+            yield comment;
+            await input;
+            if /=end\>.*/ {
+                yield comment;
+                break;
+            }
+            if /.*/ {}
+        }
+        return;
+    }
+
     until /$/ {
         yield other;
 
         if /#.*/ {
             yield comment;
         } else if /'/ {
-            until /$/ {
-                yield string;
-                if /\\./ {}
-                else if /'/ { yield string; break; }
-                await input;
-            }
+            single_quote_string();
         } else if /"/ {
             until /$/ {
                 yield string;
-                if /\\./ {}
-                else if /"/ { yield string; break; }
-                await input;
+                if /\\./ {
+                    // Escape sequences. `\#{` escapes interpolation, so this must come first.
+                } else if /#\{[^}]*\}/ {
+                    // Interpolation. Nested braces, as in `#{ {a: 1} }`, are not supported.
+                    yield variable;
+                } else if /"/ {
+                    yield string;
+                    break;
+                }
             }
-        } else if /(?:break|begin|case|def|do|elsif|else|end|ensure|for|if|module|next|raise|redo|rescue|retry|return|then|unless|until|when|while)\>/ {
+        } else if /`/ {
+            until /$/ {
+                yield string;
+                if /\\./ {
+                    // Escape sequences
+                } else if /#\{[^}]*\}/ {
+                    yield variable;
+                } else if /`/ {
+                    yield string;
+                    break;
+                }
+            }
+        } else if /(?:begin|break|case|do|elsif|else|end|ensure|for|if|in|next|redo|rescue|retry|return|then|unless|until|when|while)\>/ {
             yield keyword.control;
-        } else if /(?:alias|and|class|defined|extend|in|include|lambda|not|or|require|self|super|undef|yield)\>/ {
+        } else if /def\s+(?:\w+\.)?(\w+[!?=]?)/ {
+            // The optional prefix covers singleton methods, as in `def self.foo`.
+            yield keyword.other;
+            yield $1 as method;
+        } else if /(?:BEGIN|END|__ENCODING__|__FILE__|__LINE__|alias|and|class|defined\?|def|module|not|or|self|super|undef|yield)\>/ {
             yield keyword.other;
         } else if /(?:true|false|nil)\>/ {
             yield constant.language;
-        } else if /(?i:-?(?:0x[\da-fA-F_]+|0b[01_]+|0o[0-7_]+|[\d_]+\.?[\d_]*|\.[\d_]+)(?:e[+-]?[\d_]+)?j?)/ {
+        } else if /(?i:-?(?:0x[\da-f_]+|0b[01_]+|0o[0-7_]+|\d+[\d_]*(?:\.\d+[\d_]*)?(?:e[+-]?[\d_]+)?)r?i?)\>/ {
+            // Floats need digits on both sides of the dot, so that `1..2` and
+            // `1.upto(2)` don't swallow the dot.
             if /\w+/ {
                 // Invalid numeric literal
             } else {
                 yield constant.numeric;
             }
-        } else if /(\w+)\s*\(/ {
+        } else if /(?:@{1,2}|\$)[A-Za-z_]\w*/ {
+            yield variable;
+        } else if /::/ {
+            // Scope resolution, so that `Foo::Bar` isn't mistaken for a symbol.
+        } else if /:[A-Za-z_]\w*[!?=]?/ {
+            yield constant.language;
+        } else if /[A-Z]\w*/ {
+            yield storage.type;
+        } else if /(\w+[!?=]?)\s*\(/ {
             yield $1 as method;
-        } else if /\w+/ {
+        } else if /\w+[!?=]?/ {
             // Gobble word chars to align the next iteration on a word boundary.
         }
 
