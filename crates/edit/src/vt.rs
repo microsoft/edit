@@ -86,13 +86,20 @@ impl Parser {
     /// is just the result of the user literally pressing the Escape key.
     pub fn read_timeout(&mut self) -> std::time::Duration {
         match self.state {
-            // 100ms is a upper ceiling for a responsive feel.
-            // Realistically though, this could be much lower.
+            // All incomplete sequence states need a bounded wait. Otherwise a truncated OSC/DCS
+            // sequence (or a bare Alt+P interpreted as a DCS start) can wedge the input loop forever.
             //
-            // However, there seems to be issues with OpenSSH on Windows.
+            // 100ms is a upper ceiling for a responsive feel. Realistically though, this could be
+            // much lower. However, there seems to be issues with OpenSSH on Windows.
             // See: https://github.com/PowerShell/Win32-OpenSSH/issues/2275
-            State::Esc => time::Duration::from_millis(100),
-            _ => time::Duration::MAX,
+            State::Esc
+            | State::Ss3
+            | State::Csi
+            | State::Osc
+            | State::Dcs
+            | State::OscEsc
+            | State::DcsEsc => time::Duration::from_millis(100),
+            State::Ground => time::Duration::MAX,
         }
     }
 
@@ -154,9 +161,25 @@ impl<'input> Stream<'_, 'input> {
         // returned `Some(..)` timeout, and if the caller did everything correctly
         // and there was indeed a timeout, we should be called with an empty
         // input. In that case we'll return the escape as its own token.
-        if input.is_empty() && matches!(self.parser.state, State::Esc) {
-            self.parser.state = State::Ground;
-            return Some(Token::Esc('\0'));
+        if input.is_empty() {
+            match self.parser.state {
+                State::Esc => {
+                    self.parser.state = State::Ground;
+                    return Some(Token::Esc('\0'));
+                }
+                // An incomplete sequence may never be completed. Abandon it after the bounded wait
+                // instead of trapping all subsequent input in the parser.
+                State::Ss3
+                | State::Csi
+                | State::Osc
+                | State::Dcs
+                | State::OscEsc
+                | State::DcsEsc => {
+                    self.parser.state = State::Ground;
+                    return None;
+                }
+                State::Ground => {}
+            }
         }
 
         while self.off < bytes.len() {
@@ -351,5 +374,52 @@ impl<'input> Stream<'_, 'input> {
         }
 
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Parser, State, Token};
+
+    fn assert_abandoned(mut parser: Parser, input: &str) {
+        let mut stream = parser.parse(input);
+        while stream.next().is_some() {}
+        drop(stream);
+        assert!(
+            !matches!(parser.state, State::Ground),
+            "test setup should leave parser in an incomplete state"
+        );
+
+        assert!(
+            parser.read_timeout() != std::time::Duration::MAX,
+            "incomplete state should have a bounded wait"
+        );
+        let mut stream = parser.parse("");
+        assert!(stream.next().is_none());
+        drop(stream);
+        assert!(matches!(parser.state, State::Ground), "timeout should reset parser to ground");
+    }
+
+    #[test]
+    fn incomplete_osc_is_abandoned_after_timeout() {
+        let mut parser = Parser::new();
+        let mut stream = parser.parse("\x1b]11;rgb:aa");
+        assert!(matches!(stream.next(), Some(Token::Osc { partial: true, .. })));
+        assert!(stream.next().is_none());
+        assert_abandoned(parser, "\x1b]11;rgb:aa");
+    }
+
+    #[test]
+    fn incomplete_dcs_is_abandoned_after_timeout() {
+        let mut parser = Parser::new();
+        let mut stream = parser.parse("\x1bPunterminated");
+        assert!(matches!(stream.next(), Some(Token::Dcs { partial: true, .. })));
+        assert!(stream.next().is_none());
+        assert_abandoned(parser, "\x1bPunterminated");
+    }
+
+    #[test]
+    fn incomplete_csi_is_abandoned_after_timeout() {
+        assert_abandoned(Parser::new(), "\x1b[12");
     }
 }
