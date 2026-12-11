@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use edit::arena::{arena_format, read_to_string, scratch_arena};
 use edit::buffer::TextBuffer;
@@ -7,10 +7,17 @@ use edit::json;
 use edit::lsh::{LANGUAGES, Language};
 
 use crate::apperr;
+use crate::state::DisplayablePathBuf;
+
+const RECENT_FILES_NAME: &str = "recent.txt";
+const RECENT_FILES_MAX: usize = 5;
 
 pub struct Settings {
     pub path: PathBuf,
     pub file_associations: Vec<(String, &'static Language)>,
+    /// Most recently opened files, newest first. Stored separately from settings.json,
+    /// because that file is owned by the user and we must not rewrite it.
+    pub recent_files: Vec<DisplayablePathBuf>,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -27,7 +34,7 @@ impl Settings {
     }
 
     const fn new() -> Self {
-        Settings { path: PathBuf::new(), file_associations: Vec::new() }
+        Settings { path: PathBuf::new(), file_associations: Vec::new(), recent_files: Vec::new() }
     }
 
     pub fn borrow() -> Ref<'static, Settings> {
@@ -50,6 +57,8 @@ impl Settings {
             Some(p) => p,
             None => return Ok(()),
         };
+
+        self.load_recent_files();
 
         let scratch = scratch_arena(None);
         let str = match read_to_string(&scratch, &self.path) {
@@ -82,6 +91,48 @@ impl Settings {
         }
 
         Ok(())
+    }
+
+    fn load_recent_files(&mut self) {
+        // The list is a mere convenience, so any errors are ignored.
+        let scratch = scratch_arena(None);
+        let Ok(str) = read_to_string(&scratch, self.path.with_file_name(RECENT_FILES_NAME)) else {
+            return;
+        };
+        for line in str.lines().take(RECENT_FILES_MAX) {
+            if Path::new(line).is_absolute() {
+                self.recent_files.push(DisplayablePathBuf::from(line));
+            }
+        }
+    }
+
+    /// Moves the given absolute, normalized path to the front of the recent files and persists them.
+    pub fn record_recent_file(path: &Path) {
+        // Our line-based storage format only supports UTF-8 paths without newlines.
+        let Some(str) = path.to_str().filter(|s| !s.contains('\n')) else {
+            return;
+        };
+
+        let s = &mut *SETTINGS.0.borrow_mut();
+        s.recent_files.retain(|p| p.as_path() != path);
+        s.recent_files.insert(0, DisplayablePathBuf::from(str));
+        s.recent_files.truncate(RECENT_FILES_MAX);
+
+        if s.path.as_os_str().is_empty() {
+            return;
+        }
+
+        let mut contents = String::new();
+        for p in &s.recent_files {
+            contents.push_str(p.as_str());
+            contents.push('\n');
+        }
+
+        let path = s.path.with_file_name(RECENT_FILES_NAME);
+        if let Some(parent) = path.parent() {
+            _ = std::fs::create_dir_all(parent);
+        }
+        _ = std::fs::write(path, contents);
     }
 }
 
