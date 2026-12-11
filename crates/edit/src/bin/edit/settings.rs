@@ -1,12 +1,11 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use edit::arena::{arena_format, read_to_string, scratch_arena};
 use edit::buffer::TextBuffer;
 use edit::cell::{Ref, SemiRefCell};
 use edit::lsh::{LANGUAGES, Language};
 use edit::{json, path as edit_path};
-use stdext::arena::{read_to_string, scratch_arena};
-use stdext::arena_format;
 
 use crate::apperr;
 
