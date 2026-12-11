@@ -1,18 +1,23 @@
-use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use edit::arena::{arena_format, read_to_string, scratch_arena};
 use edit::buffer::TextBuffer;
 use edit::cell::{Ref, SemiRefCell};
+use edit::json;
 use edit::lsh::{LANGUAGES, Language};
-use edit::{json, path as edit_path};
 
 use crate::apperr;
+use crate::state::DisplayablePathBuf;
+
+const RECENT_FILES_NAME: &str = "recent.txt";
+const RECENT_FILES_MAX: usize = 5;
 
 pub struct Settings {
     pub path: PathBuf,
     pub file_associations: Vec<(String, &'static Language)>,
-    pub recent_files: Vec<PathBuf>,
+    /// Most recently opened files, newest first. Stored separately from settings.json,
+    /// because that file is owned by the user and we must not rewrite it.
+    pub recent_files: Vec<DisplayablePathBuf>,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -23,8 +28,7 @@ impl Settings {
     /// Fills the given settings.json text buffer with some initial contents for convenience.
     pub fn bootstrap(tb: &mut TextBuffer) {
         tb.set_crlf(false);
-        let contents = Self::borrow().to_json();
-        tb.write_raw(contents.as_bytes());
+        tb.write_raw(b"{\n}\n");
         tb.cursor_move_to_logical(Default::default());
         tb.mark_as_clean();
     }
@@ -53,6 +57,8 @@ impl Settings {
             Some(p) => p,
             None => return Ok(()),
         };
+
+        self.load_recent_files();
 
         let scratch = scratch_arena(None);
         let str = match read_to_string(&scratch, &self.path) {
@@ -84,103 +90,50 @@ impl Settings {
             }
         }
 
-        // EN: Persist at most five unique absolute paths, newest first.
-        // 中文：最近開啟檔案最多保存五筆不重複的絕對路徑，最新項目在前。
-        if let Some(value) = root.get("files.recent") {
-            let Some(values) = value.as_array() else {
-                return Err(apperr::Error::SettingsInvalid("files.recent"));
-            };
-            for value in values.iter().take(5) {
-                let Some(value) = value.as_str() else {
-                    return Err(apperr::Error::SettingsInvalid("files.recent"));
-                };
-                let path = PathBuf::from(value);
-                if !path.is_absolute() {
-                    return Err(apperr::Error::SettingsInvalid("files.recent"));
-                }
-                let path = edit_path::normalize(&path);
-                if !self.recent_files.contains(&path) {
-                    self.recent_files.push(path);
-                }
+        Ok(())
+    }
+
+    fn load_recent_files(&mut self) {
+        // The list is a mere convenience, so any errors are ignored.
+        let scratch = scratch_arena(None);
+        let Ok(str) = read_to_string(&scratch, self.path.with_file_name(RECENT_FILES_NAME)) else {
+            return;
+        };
+        for line in str.lines().take(RECENT_FILES_MAX) {
+            if Path::new(line).is_absolute() {
+                self.recent_files.push(DisplayablePathBuf::from(line));
             }
         }
-
-        Ok(())
     }
 
-    /// EN: Moves a successfully opened file to the front of the recent-file list.
-    /// 中文：將成功開啟的檔案移至最近檔案清單最前方。
-    pub fn record_recent_file(path: &Path) -> apperr::Result<()> {
-        let absolute = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            std::env::current_dir()?.join(path)
+    /// Moves the given absolute, normalized path to the front of the recent files and persists them.
+    pub fn record_recent_file(path: &Path) {
+        // Our line-based storage format only supports UTF-8 paths without newlines.
+        let Some(str) = path.to_str().filter(|s| !s.contains('\n')) else {
+            return;
         };
-        let absolute = edit_path::normalize(&absolute);
-        let settings = &mut *SETTINGS.0.borrow_mut();
-        settings.remember_recent_file(absolute);
-        settings.save()
-    }
 
-    fn remember_recent_file(&mut self, path: PathBuf) {
-        self.recent_files.retain(|recent| recent != &path);
-        self.recent_files.insert(0, path);
-        self.recent_files.truncate(5);
-    }
+        let s = &mut *SETTINGS.0.borrow_mut();
+        s.recent_files.retain(|p| p.as_path() != path);
+        s.recent_files.insert(0, DisplayablePathBuf::from(str));
+        s.recent_files.truncate(RECENT_FILES_MAX);
 
-    fn save(&self) -> apperr::Result<()> {
-        if self.path.as_os_str().is_empty() {
-            return Ok(());
+        if s.path.as_os_str().is_empty() {
+            return;
         }
-        if let Some(parent) = self.path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(&self.path, self.to_json())?;
-        Ok(())
-    }
 
-    fn to_json(&self) -> String {
-        // EN: Serialize generated settings with LF on every supported platform.
-        // 中文：自行序列化設定，確保所有支援平台皆固定使用 LF。
-        let mut contents = String::from("{\n  \"files.associations\": {");
-        for (index, (pattern, language)) in self.file_associations.iter().enumerate() {
-            contents.push_str(if index == 0 { "\n    " } else { ",\n    " });
-            write_json_string(&mut contents, pattern);
-            contents.push_str(": ");
-            write_json_string(&mut contents, language.id);
+        let mut contents = String::new();
+        for p in &s.recent_files {
+            contents.push_str(p.as_str());
+            contents.push('\n');
         }
-        if !self.file_associations.is_empty() {
-            contents.push_str("\n  ");
-        }
-        contents.push_str("},\n  \"files.recent\": [");
-        for (index, path) in self.recent_files.iter().enumerate() {
-            contents.push_str(if index == 0 { "\n    " } else { ",\n    " });
-            write_json_string(&mut contents, &path.to_string_lossy());
-        }
-        if !self.recent_files.is_empty() {
-            contents.push_str("\n  ");
-        }
-        contents.push_str("]\n}\n");
-        contents
-    }
-}
 
-fn write_json_string(output: &mut String, value: &str) {
-    output.push('"');
-    for ch in value.chars() {
-        match ch {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\0'..='\u{1f}' => _ = write!(output, "\\u{:04x}", ch as u32),
-            _ => output.push(ch),
+        let path = s.path.with_file_name(RECENT_FILES_NAME);
+        if let Some(parent) = path.parent() {
+            _ = std::fs::create_dir_all(parent);
         }
+        _ = std::fs::write(path, contents);
     }
-    output.push('"');
 }
 
 fn settings_json_path() -> Option<PathBuf> {
@@ -212,31 +165,5 @@ fn config_dir() -> Option<PathBuf> {
         var_path("XDG_CONFIG_HOME")
             .or_else(|| var_path("HOME").map(|p| push(p, ".config")))
             .map(|p| push(p, "msedit"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recent_files_keep_the_newest_unique_five_paths() {
-        let mut settings = Settings::new();
-        for name in ["one", "two", "three", "four", "five", "six", "four"] {
-            settings.remember_recent_file(PathBuf::from(name));
-        }
-        assert_eq!(
-            settings.recent_files,
-            ["four", "six", "five", "three", "two"].map(PathBuf::from)
-        );
-    }
-
-    #[test]
-    fn recent_file_json_uses_lf() {
-        let mut settings = Settings::new();
-        settings.recent_files.push(PathBuf::from("C:/notes/readme.md"));
-        let json = settings.to_json();
-        assert!(json.contains("\"files.recent\""));
-        assert!(!json.contains("\r\n"));
     }
 }
