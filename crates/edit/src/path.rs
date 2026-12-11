@@ -3,114 +3,114 @@
 
 //! Path related helpers.
 
+use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, MAIN_SEPARATOR_STR, Path, PathBuf};
 
-#[derive(Clone, Copy)]
-enum EnvVarSyntax {
-    Percent,
-    Dollar,
+use crate::simd::memchr2;
+
+/// Expands a leading `~` and environment variables (`%NAME%` on Windows, `$NAME`/`${NAME}` elsewhere).
+/// Unknown and empty variables are left as-is.
+pub fn expand(path: &Path) -> Cow<'_, Path> {
+    expand_with(path, |name| std::env::var_os(name))
 }
 
-/// Expands environment variables and a leading home-directory marker.
-///
-/// Windows paths use `%NAME%` variables (excluding `=` and NUL); other platforms
-/// use `$NAME` with an ASCII identifier.
-pub fn expand(path: &Path) -> PathBuf {
-    let syntax = if cfg!(windows) { EnvVarSyntax::Percent } else { EnvVarSyntax::Dollar };
-    let home =
-        if cfg!(windows) { std::env::var_os("USERPROFILE") } else { std::env::var_os("HOME") };
-    expand_with(path, syntax, home, |name| std::env::var_os(name))
-}
+fn expand_with(path: &Path, get_var: impl Fn(&OsStr) -> Option<OsString>) -> Cow<'_, Path> {
+    const WINDOWS: bool = cfg!(windows);
+    const INDUCER: u8 = if WINDOWS { b'%' } else { b'$' };
+    const HOME: &str = if WINDOWS { "USERPROFILE" } else { "HOME" };
 
-fn expand_with(
-    path: &Path,
-    syntax: EnvVarSyntax,
-    home: Option<OsString>,
-    mut get_var: impl FnMut(&OsStr) -> Option<OsString>,
-) -> PathBuf {
     let bytes = path.as_os_str().as_encoded_bytes();
-    let mut expanded = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    let mut changed = false;
+    // SAFETY: All split points are adjacent to an ASCII byte,
+    // which is always a char boundary in UTF-8 and WTF-8.
+    let slice =
+        |beg: usize, end: usize| unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[beg..end]) };
+    let get = |name: &OsStr| get_var(name).filter(|v| !v.is_empty());
+    let mut res = OsString::new();
+    let mut beg = 0;
 
+    // Replace a lone "~" or leading "~/" with $HOME.
     if bytes.first() == Some(&b'~')
-        && (bytes.len() == 1
-            || bytes.get(1) == Some(&b'/')
-            || (matches!(syntax, EnvVarSyntax::Percent) && bytes.get(1) == Some(&b'\\')))
-        && let Some(home) = home.filter(|home| !home.is_empty())
+        && match bytes.get(1) {
+            None | Some(b'/') => true,
+            Some(b'\\') => WINDOWS,
+            _ => false,
+        }
+        && let Some(home) = get(OsStr::new(HOME))
     {
-        expanded.extend_from_slice(home.as_encoded_bytes());
-        i = 1;
-        changed = true;
+        res.push(home);
+        beg = 1;
     }
 
-    while i < bytes.len() {
-        let delimiter = match syntax {
-            EnvVarSyntax::Percent => b'%',
-            EnvVarSyntax::Dollar => b'$',
-        };
-        if bytes[i] != delimiter {
-            expanded.push(bytes[i]);
-            i += 1;
-            continue;
+    // Replace $NAME and ${NAME} (or %NAME% on Windows) with the corresponding env var.
+    let mut off = beg;
+    loop {
+        // Find the next $/%.
+        off = memchr2(INDUCER, INDUCER, bytes, off);
+        if off >= bytes.len() {
+            break;
         }
 
-        let name_start = i + 1;
-        let name_end = match syntax {
-            EnvVarSyntax::Percent => bytes[name_start..]
-                .iter()
-                .position(|&b| b == b'%')
-                .map(|offset| name_start + offset)
-                .filter(|&end| valid_percent_env_name(&bytes[name_start..end])),
-            EnvVarSyntax::Dollar => {
-                if bytes.get(name_start).is_some_and(|&b| is_env_name_start(b)) {
-                    let mut end = name_start + 1;
-                    while bytes.get(end).is_some_and(|&b| is_env_name_continue(b)) {
-                        end += 1;
-                    }
-                    Some(end)
-                } else {
-                    None
-                }
-            }
-        };
+        // The start of the variable reference (the $ or % character).
+        let var_beg = off;
+        off += 1;
+        let mut name_beg = off;
 
-        if let Some(name_end) = name_end {
-            // Both bounds follow ASCII syntax bytes in the original encoded path.
-            let name = unsafe { OsStr::from_encoded_bytes_unchecked(&bytes[name_start..name_end]) };
-            if let Some(value) = get_var(name).filter(|value| !value.is_empty()) {
-                expanded.extend_from_slice(value.as_encoded_bytes());
-                i = name_end + usize::from(matches!(syntax, EnvVarSyntax::Percent));
-                changed = true;
+        let name_end = if WINDOWS {
+            // Windows: Easy, look for closing %.
+            let name_end = memchr2(INDUCER, INDUCER, bytes, off);
+            if name_end >= bytes.len() {
+                break;
+            }
+            off = name_end + 1;
+            name_end
+        } else if bytes.get(off) == Some(&b'{') {
+            // If it starts with "${" look for the closing "}" and consume it too.
+            off += 1;
+            name_beg = off;
+
+            let name_end = memchr2(b'}', b'}', bytes, off);
+            if name_end >= bytes.len() {
+                // Unclosed "${". Continue scanning after it.
                 continue;
             }
+
+            off = name_end + 1;
+            name_end
+        } else {
+            // Otherwise, we gobble 1 standard issue variable name.
+            let rest = &bytes[name_beg..];
+            off = name_beg
+                + rest
+                    .iter()
+                    .position(|&b| !b.is_ascii_alphanumeric() && b != b'_')
+                    .unwrap_or(rest.len());
+            off
+        };
+
+        // If the key is empty ("%%") or could not be found we won't replace it.
+        if name_beg < name_end
+            // On Windows, don't expand hidden variables such as "=C:",
+            // just like ExpandEnvironmentStringsW.
+            && (!WINDOWS || bytes[name_beg] != b'=')
+            && let Some(value) = get(slice(name_beg, name_end))
+        {
+            res.push(slice(beg, var_beg));
+            res.push(value);
+            beg = off;
+        } else {
+            // On failure we retry from the end of the name, because
+            // "%%FOO%" with FOO=foo should result in "%foo".
+            off = name_end;
         }
-
-        expanded.push(bytes[i]);
-        i += 1;
     }
 
-    if !changed {
-        return path.to_path_buf();
+    if res.is_empty() {
+        Cow::Borrowed(path)
+    } else {
+        res.push(slice(beg, bytes.len()));
+        Cow::Owned(res.into())
     }
-
-    // Original path fragments and replacement values are valid encoded strings.
-    // Splitting the original only at ASCII syntax bytes preserves encoding
-    // boundaries on both UTF-8 and Windows WTF-8.
-    PathBuf::from(unsafe { OsString::from_encoded_bytes_unchecked(expanded) })
-}
-
-fn valid_percent_env_name(name: &[u8]) -> bool {
-    !name.is_empty() && !name.contains(&b'=') && !name.contains(&0)
-}
-
-fn is_env_name_start(byte: u8) -> bool {
-    byte.is_ascii_alphabetic() || byte == b'_'
-}
-
-fn is_env_name_continue(byte: u8) -> bool {
-    is_env_name_start(byte) || byte.is_ascii_digit()
 }
 
 /// Normalizes a given path by removing redundant components.
@@ -158,113 +158,73 @@ mod tests {
 
     use super::*;
 
-    fn expand_as(path: &str, syntax: EnvVarSyntax, home: Option<&str>) -> PathBuf {
-        expand_with(Path::new(path), syntax, home.map(OsString::from), |name| match name.to_str() {
-            Some("HOME") => Some(OsString::from("/test/home")),
-            Some("WINDIR") => Some(OsString::from(r"C:\Windows")),
-            Some("USERPROFILE") => Some(OsString::from(r"C:\Users\test user")),
-            Some("ProgramFiles(x86)") => Some(OsString::from(r"C:\Program Files (x86)")),
-            Some("RELATIVE") => Some(OsString::from("a relative directory")),
-            Some("EMPTY") => Some(OsString::new()),
+    fn expand_test(cases: &[(&str, &str)]) {
+        let get_var = |name: &OsStr| match name.to_str()? {
+            "HOME" => Some("/home/me".into()),
+            "USERPROFILE" => Some(r"C:\Users\me".into()),
+            "ProgramFiles(x86)" => Some(r"C:\Program Files (x86)".into()),
+            "X_1" => Some("$HOME%HOME%".into()),
+            "EMPTY" => Some(OsString::new()),
+            "=C:" => Some(r"C:\Windows".into()),
             _ => None,
-        })
-    }
-
-    #[test]
-    fn test_expand_percent_variables() {
-        assert_eq!(
-            expand_as(r"%WINDIR%\System32", EnvVarSyntax::Percent, None),
-            PathBuf::from(r"C:\Windows\System32")
-        );
-        assert_eq!(
-            expand_as(r"%USERPROFILE%\My Documents", EnvVarSyntax::Percent, None),
-            PathBuf::from(r"C:\Users\test user\My Documents")
-        );
-        assert_eq!(
-            expand_as(r"%ProgramFiles(x86)%\Edit", EnvVarSyntax::Percent, None),
-            PathBuf::from(r"C:\Program Files (x86)\Edit")
-        );
-    }
-
-    #[test]
-    fn test_expand_dollar_variables() {
-        assert_eq!(
-            expand_as("$HOME/.ssh/config", EnvVarSyntax::Dollar, None),
-            PathBuf::from("/test/home/.ssh/config")
-        );
-        assert_eq!(
-            expand_as("$RELATIVE/file", EnvVarSyntax::Dollar, None),
-            PathBuf::from("a relative directory/file")
-        );
-        assert_eq!(
-            expand_as("$HOME/My Documents", EnvVarSyntax::Dollar, None),
-            PathBuf::from("/test/home/My Documents")
-        );
-    }
-
-    #[test]
-    fn test_expand_home_directory() {
-        assert_eq!(
-            expand_as("~/.ssh/config", EnvVarSyntax::Dollar, Some("/test/home")),
-            PathBuf::from("/test/home/.ssh/config")
-        );
-        assert_eq!(
-            expand_as("~\\Documents", EnvVarSyntax::Percent, Some(r"C:\Users\test user")),
-            PathBuf::from(r"C:\Users\test user\Documents")
-        );
-        assert_eq!(
-            expand_as("~user/file", EnvVarSyntax::Dollar, Some("/home")),
-            Path::new("~user/file")
-        );
-    }
-
-    #[test]
-    fn test_expansion_preserves_unexpanded_paths_and_tokens() {
-        for path in [
-            "ordinary/path",
-            "/ordinary/absolute path",
-            "a path/with spaces",
-            "literal$5",
-            "$",
-            "${HOME}",
-            "%",
-            "%BAD-NAME%",
-        ] {
-            assert_eq!(expand_as(path, EnvVarSyntax::Dollar, None), PathBuf::from(path));
+        };
+        for &(input, expected) in cases {
+            let actual = expand_with(Path::new(input), get_var);
+            assert_eq!(actual.as_os_str(), expected, "input: {input:?}");
         }
-        for path in [
-            r"ordinary\path",
-            r"C:\ordinary\absolute path",
-            r"a path\with spaces",
-            "literal%5",
-            "%",
-            "%MISSING%",
-            "%EMPTY%",
-            "%BAD=NAME%",
-        ] {
-            assert_eq!(expand_as(path, EnvVarSyntax::Percent, None), PathBuf::from(path));
-        }
-        assert_eq!(
-            expand_as("$MISSING/file", EnvVarSyntax::Dollar, None),
-            PathBuf::from("$MISSING/file")
-        );
-        assert_eq!(
-            expand_as("$EMPTY/file", EnvVarSyntax::Dollar, None),
-            PathBuf::from("$EMPTY/file")
-        );
-        assert_eq!(expand_as("~/file", EnvVarSyntax::Dollar, Some("")), PathBuf::from("~/file"));
     }
 
+    #[cfg(unix)]
     #[test]
-    fn test_expansion_is_not_recursive_or_cross_platform() {
-        let result =
-            expand_with(Path::new("$HOME/%WINDIR%"), EnvVarSyntax::Dollar, None, |name| match name
-                .to_str()
-            {
-                Some("HOME") => Some(OsString::from("$OTHER")),
-                _ => None,
-            });
-        assert_eq!(result, PathBuf::from("$OTHER/%WINDIR%"));
+    fn test_expand_unix() {
+        expand_test(&[
+            ("~", "/home/me"),
+            ("~/a", "/home/me/a"),
+            ("~user/a", "~user/a"),
+            ("a/~", "a/~"),
+            ("$HOME/a", "/home/me/a"),
+            ("a$HOME", "a/home/me"),
+            ("$X_1.$X_1", "$HOME%HOME%.$HOME%HOME%"),
+            ("$HOME$HOME", "/home/me/home/me"),
+            ("$", "$"),
+            ("$$HOME", "$/home/me"),
+            ("$1", "$1"),
+            ("$MISSING/$EMPTY/%HOME%", "$MISSING/$EMPTY/%HOME%"),
+            ("~/$MISSING", "/home/me/$MISSING"),
+            //
+            ("${HOME}", "/home/me"),
+            ("a${HOME}b", "a/home/meb"),
+            ("${HOME}${HOME}", "/home/me/home/me"),
+            ("${ProgramFiles(x86)}", r"C:\Program Files (x86)"),
+            ("$${HOME}", "$/home/me"),
+            ("${}$HOME", "${}/home/me"),
+            ("${MISSING}$HOME", "${MISSING}/home/me"),
+            ("${EMPTY}${HOME}", "${EMPTY}/home/me"),
+            ("${A$HOME}", "${A$HOME}"),
+            ("${", "${"),
+            ("${HOME", "${HOME"),
+            ("${/$HOME", "${//home/me"),
+            ("$HOME}", "/home/me}"),
+        ]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_expand_windows() {
+        expand_test(&[
+            ("~", r"C:\Users\me"),
+            (r"~\a", r"C:\Users\me\a"),
+            ("~/a", r"C:\Users\me/a"),
+            (r"%ProgramFiles(x86)%\a", r"C:\Program Files (x86)\a"),
+            ("%HOME%%HOME%", "/home/me/home/me"),
+            ("%X_1%", "$HOME%HOME%"),
+            ("%", "%"),
+            ("%%HOME%", "%/home/me"),
+            ("50%HOME%", "50/home/me"),
+            ("a%MISSING%HOME%", "a%MISSING/home/me"),
+            ("%EMPTY%%BAD=%$HOME", "%EMPTY%%BAD=%$HOME"),
+            ("%=C:%", "%=C:%"),
+        ]);
     }
 
     fn norm(s: &str) -> OsString {
