@@ -64,18 +64,14 @@ fn match_path_suffix(path: &[u8], suffix: &[u8]) -> bool {
     }
 
     let path = &path[path.len() - suffix.len()..];
+    path.iter().zip(suffix.iter()).all(|(&a, &b)| eq_path_byte(a, b))
+}
 
+/// Case-insensitive byte comparison that treats `\` and `/` as equal on Windows.
+fn eq_path_byte(a: u8, b: u8) -> bool {
     #[cfg(windows)]
-    {
-        path.iter().zip(suffix.iter()).all(|(a, b)| {
-            let a = if *a == b'\\' { b'/' } else { *a };
-            let b = if *b == b'\\' { b'/' } else { *b };
-            a.eq_ignore_ascii_case(&b)
-        })
-    }
-
-    #[cfg(not(windows))]
-    path.eq_ignore_ascii_case(suffix)
+    let (a, b) = (if a == b'\\' { b'/' } else { a }, if b == b'\\' { b'/' } else { b });
+    a.eq_ignore_ascii_case(&b)
 }
 
 // This code is based on https://research.swtch.com/glob.go
@@ -114,7 +110,7 @@ fn slow_path(pattern: &[u8], name: &[u8]) -> bool {
                     continue;
                 }
                 c => {
-                    if nx < name.len() && name[nx].eq_ignore_ascii_case(&c) {
+                    if nx < name.len() && eq_path_byte(name[nx], c) {
                         px += 1;
                         nx += 1;
                         continue;
@@ -259,6 +255,29 @@ mod tests {
             ("**/Cargo.toml", "dir/sub/Cargo.toml", true),
             ("**/Cargo.toml", "Cargo.lock", false),
             ("**/Cargo.toml", "dir/Cargo.lock", false),
+        ];
+
+        for (pattern, name, expected) in tests {
+            let result = glob_match(pattern, name);
+            assert_eq!(
+                result, expected,
+                "test case ({:?}, {:?}, {}) failed, got {}",
+                pattern, name, expected, result
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_glob_match_backslash_separators() {
+        let tests = [
+            // Fast path
+            ("**/.git/config", r"C:\repo\.git\config", true),
+            // Slow path
+            ("**/Makefile.*", r"C:\src\Makefile.am", true),
+            ("**/.vscode/*.json", r"C:\repo\.vscode\settings.json", true),
+            ("a/**/c", r"a\b\c", true),
+            ("a*/b", r"a\c\b", false),
         ];
 
         for (pattern, name, expected) in tests {
