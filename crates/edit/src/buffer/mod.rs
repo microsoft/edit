@@ -4218,4 +4218,22 @@ mod tests {
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
     }
+
+    // Enabling word wrap must not move the cursor to another line (#579).
+    #[test]
+    fn test_enable_word_wrap_keeps_cursor() {
+        let mut buf = TextBuffer::new(false).unwrap();
+        buf.set_margin_enabled(true);
+        buf.set_width(80);
+        buf.write_canon(b" ab");
+        buf.cursor_move_delta(CursorMovement::Grapheme, -1);
+
+        buf.set_word_wrap(true);
+        buf.set_width(80);
+
+        assert_eq!(buf.cursor_offset(), 2);
+        assert_eq!(buf.cursor_logical_pos(), Point { x: 2, y: 0 });
+        assert_eq!(buf.cursor.visual_pos, Point { x: 2, y: 0 });
+        assert_eq!(buf.visual_line_count(), 1);
+    }
 }

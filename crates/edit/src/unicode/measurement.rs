@@ -355,6 +355,7 @@ impl<'doc> MeasurementConfig<'doc> {
                 // Of course we only need to do this if the cursor isn't on a wrap opportunity already.
 
                 // The loop below should not modify the target we already found.
+                let mut offset_lookahead = offset;
                 let mut visual_pos_x_lookahead = visual_pos_x;
 
                 loop {
@@ -403,7 +404,7 @@ impl<'doc> MeasurementConfig<'doc> {
                         }
                     }
 
-                    if offset_next_cluster == offset {
+                    if offset_next_cluster == offset_lookahead {
                         // No advance and the iterator is empty? End of text reached.
                         if chunk_iter.is_empty() {
                             break;
@@ -428,6 +429,7 @@ impl<'doc> MeasurementConfig<'doc> {
                         break;
                     }
 
+                    offset_lookahead = offset_next_cluster;
                     visual_pos_x_lookahead += width;
 
                     if visual_pos_x_lookahead > self.word_wrap_column {
@@ -1073,5 +1075,23 @@ mod test {
         assert_eq!(strip_newline(b"hello\n"), b"hello");
         assert_eq!(strip_newline(b"hello\r\n"), b"hello");
         assert_eq!(strip_newline(b"hello"), b"hello");
+    }
+
+    // When the target is inside the last word of the document, the word wrap lookahead
+    // must stop at the end of the text instead of counting the last cluster again (#579).
+    #[test]
+    fn test_word_wrap_lookahead_stops_at_end_of_text() {
+        let chunks: [&[&[u8]]; 4] = [&[b" ab"], &[b" ", b"ab"], &[b" a", b"b"], &[b" ab", b""]];
+        for chunks in chunks {
+            let doc = ChunkedDoc(chunks);
+            let mut cfg = MeasurementConfig::new(&doc).with_word_wrap_column(80);
+            let cursor = cfg.goto_logical(Point { x: 2, y: 0 });
+            assert_eq!(cursor.offset, 2, "{chunks:?}");
+            assert_eq!(cursor.visual_pos, Point { x: 2, y: 0 }, "{chunks:?}");
+
+            let mut cfg = MeasurementConfig::new(&doc).with_word_wrap_column(80);
+            let cursor = cfg.goto_offset(2);
+            assert_eq!(cursor.visual_pos, Point { x: 2, y: 0 }, "{chunks:?}");
+        }
     }
 }
