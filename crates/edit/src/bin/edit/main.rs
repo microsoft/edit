@@ -291,9 +291,15 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
     }
 
     for (p, goto) in &paths {
-        let doc = state.documents.add_file_path(p)?;
-        if let Some(goto) = goto {
-            doc.cursor_move_to_goto(*goto);
+        let truncated = {
+            let doc = state.documents.add_file_path(p)?;
+            if let Some(goto) = goto {
+                doc.cursor_move_to_goto(*goto);
+            }
+            doc.buffer.borrow().file_was_truncated()
+        };
+        if truncated {
+            state.add_warning(loc(LocId::FileLoadTruncatedWarning));
         }
     }
 
@@ -312,10 +318,16 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
 // (may exit early) and before `switch_modes` (needs a console stdin).
 fn handle_stdin(state: &mut State) -> apperr::Result<()> {
     if let Some(mut file) = sys::reopen_stdin_if_redirected()? {
-        let doc = state.documents.add_untitled()?;
-        let mut tb = doc.buffer.borrow_mut();
-        tb.read_file(&mut file, None)?;
-        tb.mark_as_dirty();
+        let truncated = {
+            let doc = state.documents.add_untitled()?;
+            let mut tb = doc.buffer.borrow_mut();
+            tb.read_file(&mut file, None)?;
+            tb.mark_as_dirty();
+            tb.file_was_truncated()
+        };
+        if truncated {
+            state.add_warning(loc(LocId::FileLoadTruncatedWarning));
+        }
     } else if state.documents.len() == 0 {
         // No files were passed, and stdin is not redirected.
         state.documents.add_untitled()?;

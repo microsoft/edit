@@ -313,6 +313,7 @@ pub fn draw_dialog_encoding_change(ctx: &mut Context, state: &mut State) {
     if let Some(encoding) = change
         && let Some(doc) = state.documents.active_mut()
     {
+        let mut truncated = false;
         if reopen && doc.path.is_some() {
             let mut res = Ok(());
             if doc.buffer.borrow().is_dirty() {
@@ -320,12 +321,16 @@ pub fn draw_dialog_encoding_change(ctx: &mut Context, state: &mut State) {
             }
             if res.is_ok() {
                 res = doc.reread(Some(encoding));
+                truncated = res.is_ok() && doc.buffer.borrow().file_was_truncated();
             }
             if let Err(err) = res {
                 error_log_add(ctx, state, err);
             }
         } else {
             doc.buffer.borrow_mut().set_encoding(encoding);
+        }
+        if truncated {
+            warning_log_add(ctx, state, loc(LocId::FileLoadTruncatedWarning));
         }
     }
 

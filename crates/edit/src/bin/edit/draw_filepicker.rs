@@ -254,14 +254,17 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
 
     if let Some(path) = doit {
         let res = if state.wants_file_picker == StateFilePicker::Open {
-            state.documents.add_file_path(&path).map(|_| ())
+            state.documents.add_file_path(&path).map(|doc| doc.buffer.borrow().file_was_truncated())
         } else if let Some(doc) = state.documents.active_mut() {
-            doc.save(Some(path))
+            doc.save(Some(path)).map(|()| false)
         } else {
-            Ok(())
+            Ok(false)
         };
         match res {
-            Ok(..) => {
+            Ok(truncated) => {
+                if truncated {
+                    warning_log_add(ctx, state, loc(LocId::FileLoadTruncatedWarning));
+                }
                 ctx.needs_rerender();
                 done = true;
             }

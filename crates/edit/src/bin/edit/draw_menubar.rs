@@ -58,8 +58,10 @@ fn draw_menu_file(ctx: &mut Context, state: &mut State) {
         && !path.as_os_str().is_empty()
         && ctx.menubar_menu_button(loc(LocId::FilePreferences), 'P', vk::NULL)
     {
+        let mut truncated = false;
         match state.documents.add_file_path(path) {
             Ok(doc) => {
+                truncated = doc.buffer.borrow().file_was_truncated();
                 if let mut tb = doc.buffer.borrow_mut()
                     && tb.text_length() == 0
                 {
@@ -67,6 +69,9 @@ fn draw_menu_file(ctx: &mut Context, state: &mut State) {
                 }
             }
             Err(err) => error_log_add(ctx, state, err),
+        }
+        if truncated {
+            warning_log_add(ctx, state, loc(LocId::FileLoadTruncatedWarning));
         }
     }
     if state.documents.active().is_some()
