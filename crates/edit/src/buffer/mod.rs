@@ -1156,6 +1156,27 @@ impl TextBuffer {
 
     /// Find the next occurrence of the given `pattern` and select it.
     pub fn find_and_select(&mut self, pattern: &str, options: SearchOptions) -> icu::Result<()> {
+        self.find_and_select_impl(pattern, options, false)
+    }
+
+    /// Find the previous occurrence of the given `pattern` and select it.
+    ///
+    /// The search starts before the current selection, or before the cursor if there's none,
+    /// and wraps around to the last occurrence in the document.
+    pub fn find_and_select_prev(
+        &mut self,
+        pattern: &str,
+        options: SearchOptions,
+    ) -> icu::Result<()> {
+        self.find_and_select_impl(pattern, options, true)
+    }
+
+    fn find_and_select_impl(
+        &mut self,
+        pattern: &str,
+        options: SearchOptions,
+        backward: bool,
+    ) -> icu::Result<()> {
         if let Some(search) = &mut self.search {
             let search = search.get_mut();
             // When the search input changes we must reset the search.
@@ -1187,6 +1208,19 @@ impl TextBuffer {
         // If we previously searched through the entire document and found 0 matches,
         // then we can avoid searching again.
         if search.no_matches {
+            return Ok(());
+        }
+
+        if backward {
+            // Search for the last hit that starts before the selection (= the current hit),
+            // or before the cursor if nothing is selected.
+            let before = match self.selection {
+                Some(TextBufferSelection { beg, end }) => {
+                    self.cursor_move_to_logical_internal(self.cursor, beg.min(end)).offset
+                }
+                _ => self.cursor.offset,
+            };
+            self.find_select_prev(search, before)?;
             return Ok(());
         }
 
@@ -1381,7 +1415,56 @@ impl TextBuffer {
             hit = search.regex.next()?;
         }
 
-        search.selection_generation = if let Some(range) = &hit {
+        self.find_apply_hit(search, hit.clone());
+        Ok(hit)
+    }
+
+    /// Selects the last match that starts before `before`. If there's none,
+    /// it wraps around and selects the last match in the document instead.
+    fn find_select_prev(
+        &mut self,
+        search: &mut ActiveSearch,
+        before: usize,
+    ) -> icu::Result<Option<Range<usize>>> {
+        // ICU can only search forward, so we scan from the start of the buffer.
+        if search.buffer_generation != self.buffer.generation() {
+            unsafe { search.regex.set_text(&mut search.text, 0) };
+            search.buffer_generation = self.buffer.generation();
+        } else {
+            search.regex.reset(0);
+        }
+
+        let mut prev = None;
+        let mut last = None;
+
+        while let Some(range) = search.regex.next()? {
+            if range.start < before {
+                prev = Some(range);
+            } else if prev.is_some() {
+                // There's a hit before `before` and all following ones are past it.
+                break;
+            } else {
+                // Keep going to find the last hit for wrapping around.
+                last = Some(range);
+            }
+        }
+
+        let hit = prev.or(last);
+
+        // Position the regex right after the hit, the same way a forward search leaves it,
+        // so that a following forward search continues from here (incl. zero-width hits).
+        if let Some(range) = &hit {
+            search.regex.reset(range.start);
+            search.regex.next()?;
+        }
+
+        self.find_apply_hit(search, hit.clone());
+        Ok(hit)
+    }
+
+    /// Selects the given search hit (if any) and stores where the next forward search continues.
+    fn find_apply_hit(&mut self, search: &mut ActiveSearch, hit: Option<Range<usize>>) {
+        search.selection_generation = if let Some(range) = hit {
             // Now the search offset is no more at the start of the buffer.
             search.next_search_offset = range.end;
 
@@ -1400,8 +1483,6 @@ impl TextBuffer {
             search.no_matches = true;
             self.set_selection(None)
         };
-
-        Ok(hit)
     }
 
     fn find_parse_replacement<'a>(
@@ -4217,5 +4298,94 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    fn selected_offsets(buf: &TextBuffer) -> Option<(usize, usize)> {
+        buf.selection_range().map(|(beg, end)| (beg.offset, end.offset))
+    }
+
+    // Searching backwards must select the hit before the current one and wrap around to the last hit.
+    #[test]
+    fn test_find_prev_wraps_to_last_match() {
+        let mut buf = prep_buffer("foo bar foo bar foo");
+
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((16, 19)));
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((0, 3)));
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((16, 19)));
+    }
+
+    // Searching backwards must start before the cursor, and switching directions must continue from the current hit.
+    #[test]
+    fn test_find_prev_and_next_from_cursor() {
+        let mut buf = prep_buffer("foo bar foo bar foo");
+        buf.cursor_move_to_offset(12);
+
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((16, 19)));
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((0, 3)));
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+    }
+
+    // Searching backwards must see edits made since the last search and handle a document without hits.
+    #[test]
+    fn test_find_prev_after_edit_and_without_match() {
+        let mut buf = prep_buffer("foo bar");
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((0, 3)));
+
+        buf.cursor_move_to_offset(7);
+        buf.write_raw(b" foo");
+        buf.find_and_select_prev("foo", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+
+        let mut buf = prep_buffer("foo bar");
+        buf.find_and_select_prev("baz", Default::default()).unwrap();
+        assert_eq!(selected_offsets(&buf), None);
+    }
+
+    // Replacing after searching backwards must use the capture groups of the selected hit, not of a later one.
+    #[test]
+    fn test_find_prev_then_replace_uses_selected_hit() {
+        let mut buf = prep_buffer("foo1 foo2 foo3");
+        let options = SearchOptions { use_regex: true, ..Default::default() };
+        buf.cursor_move_to_offset(10);
+
+        buf.find_and_select_prev(r"foo(\d)", options).unwrap();
+        assert_eq!(selected_offsets(&buf), Some((5, 9)));
+        buf.find_and_replace(r"foo(\d)", options, b"$1").unwrap();
+        assert_eq!(buffer_stored_bytes(&buf), b"foo1 2 foo3");
+    }
+
+    // Searching backwards over zero-width regex hits must step from one line end to the previous one.
+    #[test]
+    fn test_find_prev_zero_width() {
+        let mut buf = prep_buffer("a\nbb\nccc");
+        let options = SearchOptions { use_regex: true, ..Default::default() };
+
+        let mut offsets = Vec::new();
+        for _ in 0..4 {
+            buf.find_and_select_prev("$", options).unwrap();
+            offsets.push(buf.cursor_logical_pos());
+        }
+        assert_eq!(
+            offsets,
+            [
+                Point { x: 3, y: 2 },
+                Point { x: 2, y: 1 },
+                Point { x: 1, y: 0 },
+                Point { x: 3, y: 2 }
+            ]
+        );
     }
 }

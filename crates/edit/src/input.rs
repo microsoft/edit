@@ -385,6 +385,13 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                                 ));
                             }
                         }
+                        // xterm encodes F1-F4 with modifiers as CSI 1 ; <modifiers> P-S.
+                        'P'..='S' => {
+                            let key = vk::F1.value() + csi.final_byte as u32 - 'P' as u32;
+                            return Some(Input::Keyboard(
+                                InputKey::new(key) | Self::parse_modifiers(csi),
+                            ));
+                        }
                         'Z' => return Some(Input::Keyboard(kbmod::SHIFT | vk::TAB)),
                         '~' => {
                             const LUT: [u8; 35] = [
@@ -589,5 +596,31 @@ impl<'input> Stream<'_, '_, 'input> {
         mouse.modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
 
         Some(Input::Mouse(mouse))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_keys(input: &str) -> Vec<u32> {
+        let mut vt_parser = vt::Parser::new();
+        let mut parser = Parser::new();
+        parser
+            .parse(vt_parser.parse(input))
+            .filter_map(|input| match input {
+                Input::Keyboard(key) => Some(key.value()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // xterm sends F1-F4 as SS3 P-S, but as CSI 1 ; <modifiers> P-S when a modifier is held.
+    #[test]
+    fn test_modified_f1_to_f4() {
+        assert_eq!(parse_keys("\x1bOR"), [vk::F3.value()]);
+        assert_eq!(parse_keys("\x1b[1;2R"), [(kbmod::SHIFT | vk::F3).value()]);
+        assert_eq!(parse_keys("\x1b[1;5P"), [(kbmod::CTRL | vk::F1).value()]);
+        assert_eq!(parse_keys("\x1b[1;6S"), [(kbmod::CTRL_SHIFT | vk::F4).value()]);
     }
 }
