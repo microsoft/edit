@@ -1,0 +1,134 @@
+#[display_name = "GNU Make"]
+#[path = "**/Makefile"]
+#[path = "**/makefile"]
+#[path = "**/GNUmakefile"]
+#[path = "**/Makefile.*"]
+#[path = "**/makefile.*"]
+#[path = "**/GNUmakefile.*"]
+#[path = "**/*.mk"]
+#[path = "**/*.mak"]
+#[path = "**/*.make"]
+pub fn makefile() {
+    until /$/ {
+        yield other;
+
+        if /\t+/ {
+            if /[@+-]+/ {}
+            shellscript();
+            if /.*/ {}
+        } else {
+            if /[ \t]+/ {}
+
+            if /#/ {
+                make_comment();
+            } else if /(?:ifeq|ifneq|ifdef|ifndef|endif|else(?:[ \t]+(?:ifeq|ifneq|ifdef|ifndef))?)\>/ {
+                yield keyword.control;
+                make_tokens();
+            } else if /(?:-include|sinclude|include)\>/ {
+                yield keyword.preprocessor;
+                make_tokens();
+            } else if /define\>/ {
+                yield keyword.other;
+                if /[ \t]+([\w.-]+)/ {
+                    yield $1 as variable;
+                }
+                make_tokens();
+
+                loop {
+                    await input;
+                    if /[ \t]*endef\>/ {
+                        yield keyword.other;
+                        make_tokens();
+                        break;
+                    }
+                    make_tokens();
+                }
+            } else if /([\w.-]+)[ \t]*(?:::=|::=|:=|\?=|\+=|!=|=)/ {
+                yield $1 as variable;
+                yield keyword.other;
+                make_tokens();
+            } else if /([^:=]+)(::?)/ {
+                yield $1 as method;
+                yield keyword.other;
+                make_rule_body();
+            } else {
+                make_tokens();
+            }
+        }
+    }
+}
+
+fn make_tokens() {
+    until /$/ {
+        yield other;
+
+        if /\\./ {
+        } else if /\\$/ {
+            await input;
+        } else if /#/ {
+            make_comment();
+        } else if /\$\([^)]*\)/ {
+            yield variable;
+        } else if /\$\{[^}]*\}/ {
+            yield variable;
+        } else if /\$\$/ {
+            yield variable;
+        } else if /\$[@%<?^+*|]/ {
+            yield variable;
+        } else if /\$[^\s]/ {
+            yield variable;
+        } else if /[\w.-]+/ {
+        }
+
+        yield other;
+    }
+}
+
+fn make_rule_body() {
+    until /$/ {
+        yield other;
+
+        if /\\./ {
+        } else if /\\$/ {
+            await input;
+        } else if /#/ {
+            make_comment();
+        } else if /\$\([^)]*\)/ {
+            yield variable;
+        } else if /\$\{[^}]*\}/ {
+            yield variable;
+        } else if /\$\$/ {
+            yield variable;
+        } else if /\$[@%<?^+*|]/ {
+            yield variable;
+        } else if /\$[^\s]/ {
+            yield variable;
+        } else if /;/ {
+            yield keyword.other;
+            shellscript();
+            if /.*/ {}
+            break;
+        } else if /\|/ {
+            yield keyword.other;
+        } else if /([^ \t|#;:]+)/ {
+            yield $1 as string;
+        } else if /[ \t]+/ {
+        }
+
+        yield other;
+    }
+}
+
+fn make_comment() {
+    loop {
+        if /\\./ {
+        } else if /\\$/ {
+            yield comment;
+            await input;
+        } else {
+            if /.*/ {}
+            yield comment;
+            break;
+        }
+    }
+}
