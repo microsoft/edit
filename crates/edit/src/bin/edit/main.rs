@@ -2,6 +2,7 @@
 // Licensed under the MIT License.
 
 mod apperr;
+mod cli;
 mod documents;
 mod draw_editor;
 mod draw_filepicker;
@@ -11,7 +12,6 @@ mod localization;
 mod settings;
 mod state;
 
-use std::path::Path;
 use std::time::Duration;
 use std::{env, process};
 
@@ -28,7 +28,7 @@ use edit::oklab::StraightRgba;
 use edit::tui::*;
 use edit::unicode::sanitize_control_chars;
 use edit::vt::{self, Token};
-use edit::{base64, path, sys, unicode};
+use edit::{base64, icu, path, sys, unicode};
 use localization::*;
 use state::*;
 
@@ -240,46 +240,27 @@ fn run() -> apperr::Result<()> {
 
 // Returns true if the application should exit early.
 fn handle_args(state: &mut State) -> apperr::Result<bool> {
+    let args = env::args_os().skip(1).collect::<Vec<_>>();
+    let encodings =
+        if cli::needs_encoding_catalog(&args) { icu::get_available_encodings().all } else { &[] };
+    let parsed = cli::parse(args, encodings).map_err(apperr::Error::Cli)?;
+
+    if parsed.help {
+        print_help();
+        return Ok(true);
+    }
+    if parsed.version {
+        print_version();
+        return Ok(true);
+    }
+
+    state.documents.set_initial_settings(parsed.settings);
+
     let scratch = scratch_arena(None);
     let mut paths = BVec::empty();
     let cwd = env::current_dir()?;
     let mut dir = None;
-    let mut parse_args = true;
-    let mut goto_next = false;
-
-    // The best CLI argument parser in the world.
-    for arg in env::args_os().skip(1) {
-        if parse_args {
-            if arg == "--" {
-                parse_args = false;
-                goto_next = false;
-                continue;
-            }
-            if arg == "-" {
-                paths.clear();
-                break;
-            }
-            if arg == "-g" || arg == "--goto" {
-                goto_next = true;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" || (cfg!(windows) && arg == "/?") {
-                print_help();
-                return Ok(true);
-            }
-            if arg == "-v" || arg == "--version" {
-                print_version();
-                return Ok(true);
-            }
-        }
-
-        let (arg, goto) = if goto_next {
-            goto_next = false;
-            documents::parse_filename_goto(Path::new(&arg))
-        } else {
-            (Path::new(&arg), None)
-        };
-
+    for (arg, goto) in parsed.files {
         let p = cwd.join(arg);
         let p = path::normalize(&p);
         if p.is_dir() {
@@ -312,9 +293,11 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
 // (may exit early) and before `switch_modes` (needs a console stdin).
 fn handle_stdin(state: &mut State) -> apperr::Result<()> {
     if let Some(mut file) = sys::reopen_stdin_if_redirected()? {
+        let settings = state.documents.initial_settings();
         let doc = state.documents.add_untitled()?;
         let mut tb = doc.buffer.borrow_mut();
         tb.read_file(&mut file, None)?;
+        settings.apply(&mut tb);
         tb.mark_as_dirty();
     } else if state.documents.len() == 0 {
         // No files were passed, and stdin is not redirected.
@@ -328,6 +311,11 @@ fn print_help() {
         "Usage: edit [OPTIONS] [FILE]...\n",
         "Options:\n",
         "    -g, --goto <FILE:LINE[:CHARACTER]>    Open a file at the specified line and character position\n",
+        "        --lineterminator <LF|CRLF>        Set the line terminator used when saving\n",
+        "        --encoding <NAME>                 Set the output encoding; existing files are auto-detected\n",
+        "        --tabs                            Use tabs for indentation\n",
+        "        --tabwidth <1-8>                  Set the tab width or spaces inserted by Tab\n",
+        "    Use -- before filenames beginning with '-'\n",
         "    -h, --help                            Print this help message\n",
         "    -v, --version                         Print the version number\n",
         "\n"

@@ -18,6 +18,20 @@ Open a file at the specified line and character position.
 The option applies only to the next file.
 Repeat it to open multiple files at specified positions.
 .TP
+\fB\-\-lineterminator\fP \fILF|CRLF\fP
+Set the line terminator used when saving. Existing files are not changed until saved.
+.TP
+\fB\-\-encoding\fP \fINAME\fP
+Set the output encoding. Existing files are decoded automatically and are not rewritten until saved.
+.TP
+\fB\-\-tabs\fP
+Use tabs for indentation.
+.TP
+\fB\-\-tabwidth\fP \fI1-8\fP
+Set tab display width, or the number of spaces inserted by Tab when tabs are disabled.
+.PP
+Unknown dash-prefixed arguments are rejected. Use \fB\-\-\fP before filenames beginning with a hyphen.
+.TP
 \fB\-h\fP, \fB\-\-help\fP
 Print the help message.
 .TP
