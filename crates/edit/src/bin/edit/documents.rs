@@ -15,6 +15,35 @@ use crate::apperr;
 use crate::settings::Settings;
 use crate::state::DisplayablePathBuf;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct InitialDocumentSettings {
+    pub line_terminator_crlf: Option<bool>,
+    pub output_encoding: Option<&'static str>,
+    pub indent_with_tabs: Option<bool>,
+    pub tab_width: Option<CoordType>,
+}
+
+impl InitialDocumentSettings {
+    pub fn apply(&self, buffer: &mut TextBuffer) {
+        if let Some(crlf) = self.line_terminator_crlf
+            && buffer.is_crlf() != crlf
+        {
+            buffer.normalize_newlines(crlf);
+        }
+        if let Some(encoding) = self.output_encoding
+            && buffer.encoding() != encoding
+        {
+            buffer.set_encoding(encoding);
+        }
+        if let Some(indent_with_tabs) = self.indent_with_tabs {
+            buffer.set_indent_with_tabs(indent_with_tabs);
+        }
+        if let Some(tab_width) = self.tab_width {
+            buffer.set_tab_size(tab_width);
+        }
+    }
+}
+
 pub struct Document {
     pub buffer: RcTextBuffer,
     pub path: Option<PathBuf>,
@@ -124,9 +153,18 @@ impl Document {
 #[derive(Default)]
 pub struct DocumentManager {
     list: Vec<Document>,
+    initial_settings: InitialDocumentSettings,
 }
 
 impl DocumentManager {
+    pub fn set_initial_settings(&mut self, settings: InitialDocumentSettings) {
+        self.initial_settings = settings;
+    }
+
+    pub fn initial_settings(&self) -> InitialDocumentSettings {
+        self.initial_settings
+    }
+
     #[inline]
     pub fn len(&self) -> usize {
         self.list.len()
@@ -180,6 +218,11 @@ impl DocumentManager {
 
     pub fn add_untitled(&mut self) -> apperr::Result<&mut Document> {
         let buffer = Self::create_buffer()?;
+        {
+            let mut tb = buffer.borrow_mut();
+            self.initial_settings.apply(&mut tb);
+            tb.mark_as_clean();
+        }
         let mut doc = Document {
             buffer,
             path: None,
@@ -226,9 +269,13 @@ impl DocumentManager {
 
         let buffer = Self::create_buffer()?;
         {
+            let mut tb = buffer.borrow_mut();
             if let Some(file) = &mut file {
-                let mut tb = buffer.borrow_mut();
                 tb.read_file(file, None)?;
+            }
+            self.initial_settings.apply(&mut tb);
+            if file.is_none() {
+                tb.mark_as_clean();
             }
         }
 
@@ -358,6 +405,7 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn test_parse_last_numbers() {
@@ -388,5 +436,93 @@ mod tests {
         assert_eq!(parse("file.txt:-10:5"), ("file.txt", Some(Point { x: 5, y: -10 })));
         assert_eq!(parse("file.txt:10:-5"), ("file.txt:10", Some(Point { x: 1, y: -5 })));
         assert_eq!(parse("file.txt:-"), ("file.txt:-", None));
+    }
+
+    #[test]
+    fn test_initial_settings_propagate_to_documents() {
+        let settings = InitialDocumentSettings {
+            line_terminator_crlf: Some(true),
+            output_encoding: Some("UTF-8 BOM"),
+            indent_with_tabs: Some(true),
+            tab_width: Some(3),
+        };
+        let mut manager = DocumentManager::default();
+        manager.set_initial_settings(settings);
+
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        for index in 0..2 {
+            let path = std::env::temp_dir().join(format!("edit-cli-{nonce}-{index}.txt"));
+            manager.add_file_path(&path).unwrap();
+        }
+        manager.add_untitled().unwrap();
+
+        assert_eq!(manager.list.len(), 3);
+        for doc in &manager.list {
+            let tb = doc.buffer.borrow();
+            assert!(tb.is_crlf());
+            assert_eq!(tb.encoding(), "UTF-8 BOM");
+            assert!(tb.indent_with_tabs());
+            assert_eq!(tb.tab_size(), 3);
+            assert!(!tb.is_dirty());
+        }
+    }
+
+    #[test]
+    fn test_initial_output_encoding_does_not_rewrite_open_file() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("edit-cli-existing-{nonce}.txt"));
+        std::fs::write(&path, b"existing\n").unwrap();
+
+        let mut manager = DocumentManager::default();
+        manager.set_initial_settings(InitialDocumentSettings {
+            output_encoding: Some("UTF-8 BOM"),
+            ..Default::default()
+        });
+        let doc = manager.add_file_path(&path).unwrap();
+
+        assert_eq!(doc.buffer.borrow().encoding(), "UTF-8 BOM");
+        assert!(doc.buffer.borrow().is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing\n");
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_matching_output_preferences_do_not_dirty_existing_file() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("edit-cli-unchanged-{nonce}.txt"));
+        std::fs::write(&path, b"existing\n").unwrap();
+
+        let mut manager = DocumentManager::default();
+        manager.set_initial_settings(InitialDocumentSettings {
+            line_terminator_crlf: Some(false),
+            output_encoding: Some("UTF-8"),
+            ..Default::default()
+        });
+        let doc = manager.add_file_path(&path).unwrap();
+
+        assert!(!doc.buffer.borrow().is_dirty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn test_save_applies_initial_newline_and_encoding_preferences() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let path = std::env::temp_dir().join(format!("edit-cli-save-format-{nonce}.txt"));
+        std::fs::write(&path, b"first\nsecond\n").unwrap();
+
+        let mut manager = DocumentManager::default();
+        manager.set_initial_settings(InitialDocumentSettings {
+            line_terminator_crlf: Some(true),
+            output_encoding: Some("UTF-8 BOM"),
+            ..Default::default()
+        });
+        let doc = manager.add_file_path(&path).unwrap();
+        assert!(doc.buffer.borrow().is_dirty());
+
+        doc.save(None).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"\xEF\xBB\xBFfirst\r\nsecond\r\n");
+        assert!(!doc.buffer.borrow().is_dirty());
+        std::fs::remove_file(path).unwrap();
     }
 }
