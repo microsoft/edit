@@ -31,3 +31,26 @@ where
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_files_use_properties_highlighting() {
+        let path = Path::new("assets/highlighting-tests/edit.desktop");
+        let language = process_file_associations(FILE_ASSOCIATIONS, path).unwrap();
+        assert_eq!(language.id, "properties");
+
+        let entry: &[u8] = include_bytes!("../../../../assets/highlighting-tests/edit.desktop");
+        let mut highlighter = Highlighter::new(&entry, language);
+        let arena = crate::arena::scratch_arena(None);
+        assert_eq!(highlighter.parse_next_line(&arena)[0].kind, HighlightKind::MetaHeader);
+        assert_eq!(highlighter.parse_next_line(&arena)[0].kind, HighlightKind::Comment);
+        for key in ["Type", "Name", "Name[fr]", "Exec", "Terminal"] {
+            let spans = highlighter.parse_next_line(&arena);
+            assert_eq!(spans[0].kind, HighlightKind::Variable);
+            assert_eq!(&entry[spans[0].start..spans[1].start], key.as_bytes());
+        }
+    }
+}
