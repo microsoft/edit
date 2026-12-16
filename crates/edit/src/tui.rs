@@ -326,6 +326,7 @@ pub struct Tui {
     /// track the state across frames and input events.
     /// This also applies to the remaining members in this block below.
     size: Size,
+    scroll_beyond_last_line: bool,
     /// Last known mouse position.
     mouse_position: Point,
     /// Between mouse down and up, the position where the mouse was pressed.
@@ -406,6 +407,7 @@ impl Tui {
             modal_default_fg: StraightRgba::zero(),
 
             size: Size { width: 80, height: 24 },
+            scroll_beyond_last_line: true,
             mouse_position: Point::MIN,
             mouse_down_position: Point::MIN,
             left_mouse_down_target: 0,
@@ -483,6 +485,11 @@ impl Tui {
     /// Set the viewport size.
     pub fn set_size(&mut self, size: Size) {
         self.size = size;
+    }
+
+    /// Sets whether textareas may scroll past the final document line.
+    pub fn set_scroll_beyond_last_line(&mut self, enabled: bool) {
+        self.scroll_beyond_last_line = enabled;
     }
 
     /// Returns an indexed color from the framebuffer.
@@ -1048,11 +1055,16 @@ impl Tui {
                         right: inner_clipped.right,
                         bottom: inner_clipped.bottom,
                     };
+                    let scroll_bounds = textarea_scroll_bounds(
+                        tb.visual_line_count(),
+                        inner.height(),
+                        self.scroll_beyond_last_line,
+                    );
                     tc.thumb_height = self.framebuffer.draw_scrollbar(
                         inner_clipped,
                         track,
                         tc.scroll_offset.y,
-                        tb.visual_line_count() + inner.height() - 1,
+                        scroll_bounds.content_height,
                     );
                 }
             }
@@ -2199,6 +2211,8 @@ impl<'a> Context<'a, '_> {
             _ => unreachable!(),
         };
 
+        let mut viewport_height = 0;
+
         if let TextBufferPayload::Editline(text) = &payload {
             content.buffer.borrow_mut().copy_from_str(*text);
         }
@@ -2206,6 +2220,7 @@ impl<'a> Context<'a, '_> {
         if let Some(node_prev) = self.tui.prev_node_map.get(node.id) {
             let node_prev = node_prev.borrow();
             if let NodeContent::Textarea(content_prev) = &node_prev.content {
+                viewport_height = node_prev.inner.height();
                 content.scroll_offset = content_prev.scroll_offset;
                 content.scroll_offset_y_drag_start = content_prev.scroll_offset_y_drag_start;
                 content.scroll_offset_x_max = content_prev.scroll_offset_x_max;
@@ -2244,7 +2259,7 @@ impl<'a> Context<'a, '_> {
             }
         }
 
-        self.textarea_adjust_scroll_offset(content);
+        self.textarea_adjust_scroll_offset(content, viewport_height);
 
         if single_line {
             node.attributes.fg = self.indexed(IndexedColor::Foreground);
@@ -2401,9 +2416,14 @@ impl<'a> Context<'a, '_> {
                         tc.scroll_offset_y_drag_start = tc.scroll_offset.y;
                     }
 
-                    // The textarea supports 1 height worth of "scrolling beyond the end".
+                    // Use the same scroll range as the scrollbar thumb.
                     // `track_height` is the same as the viewport height.
-                    let scrollable_height = tb.visual_line_count() - 1;
+                    let scrollable_height = textarea_scroll_bounds(
+                        tb.visual_line_count(),
+                        inner.height(),
+                        self.tui.scroll_beyond_last_line,
+                    )
+                    .offset_max;
 
                     if scrollable_height > 0 {
                         let trackable = track_rect.height() - tc.thumb_height;
@@ -2839,23 +2859,31 @@ impl<'a> Context<'a, '_> {
 
         let viewport_height = node_prev.inner.height();
         let cursor_y = tb.cursor_visual_pos().y;
-        // Scroll up if the cursor is above the visible area.
-        scroll_y = scroll_y.min(cursor_y);
-        // Scroll down if the cursor is below the visible area.
-        scroll_y = scroll_y.max(cursor_y - viewport_height + 1);
+        scroll_y = textarea_scroll_offset_for_cursor(
+            scroll_y,
+            cursor_y,
+            tb.visual_line_count(),
+            viewport_height,
+            self.tui.scroll_beyond_last_line,
+        );
 
         tc.scroll_offset.x = scroll_x;
         tc.scroll_offset.y = scroll_y;
     }
 
-    fn textarea_adjust_scroll_offset(&self, tc: &mut TextareaContent) {
+    fn textarea_adjust_scroll_offset(&self, tc: &mut TextareaContent, viewport_height: CoordType) {
         let tb = tc.buffer.borrow();
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
         scroll_x = scroll_x.min(tc.scroll_offset_x_max.max(tb.cursor_visual_pos().x) - 10);
         scroll_x = scroll_x.max(0);
-        scroll_y = scroll_y.clamp(0, tb.visual_line_count() - 1);
+        scroll_y = clamp_textarea_scroll_offset(
+            scroll_y,
+            tb.visual_line_count(),
+            viewport_height,
+            self.tui.scroll_beyond_last_line,
+        );
 
         if tb.is_word_wrap_enabled() {
             scroll_x = 0;
@@ -3803,6 +3831,135 @@ struct TextareaContent<'a> {
 
     single_line: bool,
     has_focus: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextareaScrollBounds {
+    offset_max: CoordType,
+    content_height: CoordType,
+}
+
+fn textarea_scroll_bounds(
+    visual_line_count: CoordType,
+    viewport_height: CoordType,
+    scroll_beyond_last_line: bool,
+) -> TextareaScrollBounds {
+    let visual_line_count = visual_line_count.max(0);
+    let viewport_height = viewport_height.max(0);
+    let offset_max = if scroll_beyond_last_line {
+        visual_line_count.saturating_sub(1)
+    } else {
+        visual_line_count.saturating_sub(viewport_height)
+    }
+    .max(0);
+
+    TextareaScrollBounds { offset_max, content_height: viewport_height.saturating_add(offset_max) }
+}
+
+fn clamp_textarea_scroll_offset(
+    scroll_offset: CoordType,
+    visual_line_count: CoordType,
+    viewport_height: CoordType,
+    scroll_beyond_last_line: bool,
+) -> CoordType {
+    let bounds =
+        textarea_scroll_bounds(visual_line_count, viewport_height, scroll_beyond_last_line);
+    scroll_offset.clamp(0, bounds.offset_max)
+}
+
+fn textarea_scroll_offset_for_cursor(
+    scroll_offset: CoordType,
+    cursor_y: CoordType,
+    visual_line_count: CoordType,
+    viewport_height: CoordType,
+    scroll_beyond_last_line: bool,
+) -> CoordType {
+    let viewport_height = viewport_height.max(1);
+    let scroll_offset =
+        scroll_offset.min(cursor_y).max(cursor_y.saturating_sub(viewport_height - 1));
+    clamp_textarea_scroll_offset(
+        scroll_offset,
+        visual_line_count,
+        viewport_height,
+        scroll_beyond_last_line,
+    )
+}
+
+#[cfg(test)]
+mod textarea_scroll_tests {
+    use super::*;
+
+    #[test]
+    fn test_scroll_beyond_last_line_preserves_default_bounds() {
+        for (visual_lines, viewport_height) in [(1, 5), (5, 5), (9, 5)] {
+            let bounds = textarea_scroll_bounds(visual_lines, viewport_height, true);
+            assert_eq!(bounds.offset_max, visual_lines - 1);
+            assert_eq!(bounds.content_height, visual_lines + viewport_height - 1);
+        }
+    }
+
+    #[test]
+    fn test_scroll_bounds_without_overscroll() {
+        for (visual_lines, viewport_height, expected_max) in [(3, 5, 0), (5, 5, 0), (9, 5, 4)] {
+            let bounds = textarea_scroll_bounds(visual_lines, viewport_height, false);
+            assert_eq!(bounds.offset_max, expected_max);
+            assert_eq!(bounds.content_height, viewport_height + expected_max);
+            assert_eq!(bounds.content_height - viewport_height, bounds.offset_max);
+        }
+    }
+
+    #[test]
+    fn test_wrapped_visual_lines_define_scroll_bounds() {
+        let mut buffer = TextBuffer::new(false).unwrap();
+        buffer.set_word_wrap(true);
+        buffer.set_width(4);
+        buffer.write_raw(b"abcdefghijkl");
+        assert_eq!(buffer.visual_line_count(), 3);
+
+        let bounds = textarea_scroll_bounds(buffer.visual_line_count(), 2, false);
+        assert_eq!(bounds.offset_max, 1);
+        assert_eq!(bounds.content_height, 3);
+    }
+
+    #[test]
+    fn test_cursor_on_final_line_stays_visible_without_overscroll() {
+        let visual_lines = 20;
+        let viewport_height = 6;
+        let final_line = visual_lines - 1;
+        let offset =
+            textarea_scroll_offset_for_cursor(0, final_line, visual_lines, viewport_height, false);
+
+        assert_eq!(offset, visual_lines - viewport_height);
+        assert_eq!(final_line, offset + viewport_height - 1);
+    }
+
+    #[test]
+    fn test_scroll_bounds_recalculate_after_resize_and_shrink() {
+        assert_eq!(textarea_scroll_bounds(100, 20, false).offset_max, 80);
+        assert_eq!(textarea_scroll_bounds(100, 40, false).offset_max, 60);
+        assert_eq!(textarea_scroll_bounds(12, 40, false).offset_max, 0);
+        assert_eq!(clamp_textarea_scroll_offset(80, 100, 40, false), 60);
+        assert_eq!(clamp_textarea_scroll_offset(60, 12, 40, false), 0);
+    }
+
+    #[test]
+    fn test_scroll_bounds_handle_empty_and_extreme_sizes() {
+        assert_eq!(
+            textarea_scroll_bounds(0, 10, false),
+            TextareaScrollBounds { offset_max: 0, content_height: 10 }
+        );
+        assert_eq!(textarea_scroll_bounds(1, 0, false).offset_max, 1);
+        assert_eq!(
+            textarea_scroll_bounds(CoordType::MAX, CoordType::MAX, true).offset_max,
+            CoordType::MAX - 1
+        );
+        assert_eq!(
+            textarea_scroll_bounds(CoordType::MAX, CoordType::MAX, false).content_height,
+            CoordType::MAX
+        );
+        assert_eq!(clamp_textarea_scroll_offset(CoordType::MAX, 10, 4, false), 6);
+        assert_eq!(clamp_textarea_scroll_offset(CoordType::MIN, 10, 4, false), 0);
+    }
 }
 
 /// NOTE: Must not contain items that require drop().
