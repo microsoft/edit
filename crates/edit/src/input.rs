@@ -219,35 +219,36 @@ pub mod kbmod {
     pub const CTRL_ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x07000000);
 }
 
-/// Mouse input state. Up/Down, Left/Right, etc.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
+/// Held mouse button state.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum InputMouseState {
     #[default]
     None,
-
-    // These 3 carry their state between frames.
     Left,
     Middle,
     Right,
-
-    // These 2 get reset to None on the next frame.
-    Release,
-    Scroll,
 }
 
-/// Mouse input.
-#[derive(Clone, Copy)]
+/// Mouse button or motion input.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub struct InputMouse {
-    /// The state of the mouse.Up/Down, Left/Right, etc.
+    /// Currently held mouse button.
     pub state: InputMouseState,
     /// Any keyboard modifiers that are held down.
     pub modifiers: InputKeyMod,
     /// Position of the mouse in the viewport.
     pub position: Point,
+}
+
+/// Mouse wheel scroll input.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct InputScroll {
+    /// Any keyboard modifiers that are held down.
+    pub modifiers: InputKeyMod,
+    /// Position of the mouse in the viewport.
+    pub position: Point,
     /// Scroll delta.
-    pub scroll: Point,
-    /// Whether the mouse is being dragged with a button held down.
-    pub drag: bool,
+    pub delta: Point,
 }
 
 /// Primary result type of the parser.
@@ -261,8 +262,10 @@ pub enum Input<'input> {
     Paste(Vec<u8>),
     /// Keyboard input.
     Keyboard(InputKey),
-    /// Mouse input.
+    /// Mouse button or motion input.
     Mouse(InputMouse),
+    /// Mouse wheel scroll input.
+    Scroll(InputScroll),
 }
 
 /// Parses VT sequences into input events.
@@ -553,41 +556,155 @@ impl<'input> Stream<'_, '_, 'input> {
         };
 
         let kind = btn & !MODIFIERS;
-        let x = x as CoordType - 1;
-        let y = y as CoordType - 1;
-        let mut mouse = InputMouse {
-            state: InputMouseState::None,
-            modifiers: kbmod::NONE,
-            position: Point { x, y },
-            scroll: Default::default(),
-            drag: false,
-        };
+        let position = Point { x: x as CoordType - 1, y: y as CoordType - 1 };
 
-        if final_byte == 'm' {
-            // M = down, m = release.
-            // I know there's an InputMouseState::Release, but that's because the internals of tui.rs
-            // have leaked into intput.rs. input.rs indicates release by the absence of buttons being
-            // held, which is InputMouseState::None. This makes it more reliable in my opinion.
-        } else if (WHEEL..WHEEL + 0x04).contains(&kind) {
-            let delta = if (btn & 0x01) != 0 { 1 } else { -1 };
+        let mut modifiers = kbmod::NONE;
+        modifiers |= if (btn & SHIFT) != 0 { kbmod::SHIFT } else { kbmod::NONE };
+        modifiers |= if (btn & ALT) != 0 { kbmod::ALT } else { kbmod::NONE };
+        modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
+
+        if final_byte != 'm' && (WHEEL..WHEEL + 0x04).contains(&kind) {
+            let mut delta = Point::default();
+            let amount = if (btn & 0x01) != 0 { 1 } else { -1 };
             let idx = if (btn & (0x02 | SHIFT)) != 0 { 0 } else { 1 };
-            mouse.scroll.as_array()[idx] += delta;
-            mouse.state = InputMouseState::Scroll;
-        } else if (kind & !MOTION) < 3 {
-            match kind & 3 {
-                0 => mouse.state = InputMouseState::Left,
-                1 => mouse.state = InputMouseState::Middle,
-                2 => mouse.state = InputMouseState::Right,
-                _ => {}
-            }
-            mouse.drag = (kind & MOTION) != 0;
+            delta.as_array()[idx] = amount;
+            return Some(Input::Scroll(InputScroll { modifiers, position, delta }));
         }
 
-        mouse.modifiers = kbmod::NONE;
-        mouse.modifiers |= if (btn & SHIFT) != 0 { kbmod::SHIFT } else { kbmod::NONE };
-        mouse.modifiers |= if (btn & ALT) != 0 { kbmod::ALT } else { kbmod::NONE };
-        mouse.modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
+        let state = if final_byte == 'm' {
+            InputMouseState::None
+        } else {
+            match kind & !MOTION {
+                0 => InputMouseState::Left,
+                1 => InputMouseState::Middle,
+                2 => InputMouseState::Right,
+                _ => InputMouseState::None,
+            }
+        };
 
-        Some(Input::Mouse(mouse))
+        Some(Input::Mouse(InputMouse { state, modifiers, position }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(raw: &str) -> Vec<Input<'_>> {
+        let mut vt_parser = vt::Parser::new();
+        let mut input_parser = Parser::new();
+        input_parser.parse(vt_parser.parse(raw)).collect()
+    }
+
+    #[test]
+    fn sgr_mouse_and_scroll_events() {
+        let events = parse_all(concat!(
+            "\x1b[<0;10;6M",
+            "\x1b[<32;12;8M",
+            "\x1b[<0;12;8m",
+            "\x1b[<65;10;6M",
+            "\x1b[<64;10;6M",
+            "\x1b[<68;10;6M",
+            "\x1b[<73;10;6M",
+            "\x1b[<18;5;4M",
+        ));
+
+        assert_eq!(events.len(), 8);
+
+        assert!(matches!(
+            events[0],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::Left,
+                modifiers: kbmod::NONE,
+                position: Point { x: 9, y: 5 },
+            })
+        ));
+        assert!(matches!(
+            events[1],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::Left,
+                modifiers: kbmod::NONE,
+                position: Point { x: 11, y: 7 },
+            })
+        ));
+        assert!(matches!(
+            events[2],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::None,
+                modifiers: kbmod::NONE,
+                position: Point { x: 11, y: 7 },
+            })
+        ));
+        assert!(matches!(
+            events[3],
+            Input::Scroll(InputScroll {
+                modifiers: kbmod::NONE,
+                position: Point { x: 9, y: 5 },
+                delta: Point { x: 0, y: 1 },
+            })
+        ));
+        assert!(matches!(
+            events[4],
+            Input::Scroll(InputScroll {
+                modifiers: kbmod::NONE,
+                position: Point { x: 9, y: 5 },
+                delta: Point { x: 0, y: -1 },
+            })
+        ));
+        assert!(matches!(
+            events[5],
+            Input::Scroll(InputScroll {
+                modifiers: kbmod::SHIFT,
+                position: Point { x: 9, y: 5 },
+                delta: Point { x: -1, y: 0 },
+            })
+        ));
+        assert!(matches!(
+            events[6],
+            Input::Scroll(InputScroll {
+                modifiers: kbmod::ALT,
+                position: Point { x: 9, y: 5 },
+                delta: Point { x: 0, y: 1 },
+            })
+        ));
+        assert!(matches!(
+            events[7],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::Right,
+                modifiers: kbmod::CTRL,
+                position: Point { x: 4, y: 3 },
+            })
+        ));
+    }
+
+    #[test]
+    fn x10_mouse_and_scroll_events() {
+        let events = parse_all("\x1b[M !!\x1b[M#!!\x1b[Ma!!");
+        assert_eq!(events.len(), 3);
+
+        assert!(matches!(
+            events[0],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::Left,
+                modifiers: kbmod::NONE,
+                position: Point { x: 0, y: 0 },
+            })
+        ));
+        assert!(matches!(
+            events[1],
+            Input::Mouse(InputMouse {
+                state: InputMouseState::None,
+                modifiers: kbmod::NONE,
+                position: Point { x: 0, y: 0 },
+            })
+        ));
+        assert!(matches!(
+            events[2],
+            Input::Scroll(InputScroll {
+                modifiers: kbmod::NONE,
+                position: Point { x: 0, y: 0 },
+                delta: Point { x: 0, y: 1 },
+            })
+        ));
     }
 }
