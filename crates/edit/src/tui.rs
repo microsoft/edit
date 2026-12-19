@@ -169,6 +169,39 @@ type Input<'input> = input::Input<'input>;
 type InputKey = input::InputKey;
 type InputMouseState = input::InputMouseState;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputMouseEvent {
+    None,
+    LeftDown,
+    Move,
+    Up,
+    Tick,
+}
+
+fn textarea_auto_scroll_delta(inner: Rect, text_rect: Rect, down: Point, mouse: Point) -> Point {
+    if inner.height() < 2 {
+        return Point::default();
+    }
+
+    fn calc(min: CoordType, max: CoordType, down: CoordType, mouse: CoordType) -> CoordType {
+        let zone_height = ((max - min) / 2).min(3);
+        let scroll_min = down.min(min + zone_height);
+        let scroll_max = down.max(max - zone_height - 1);
+        let delta_min = (mouse - scroll_min).clamp(-zone_height, 0);
+        let delta_max = (mouse - scroll_max).clamp(0, zone_height);
+        let idx = 3 + delta_min + delta_max;
+
+        const SPEEDS: [CoordType; 7] = [-9, -3, -1, 0, 1, 3, 9];
+        let idx = idx.clamp(0, SPEEDS.len() as CoordType - 1) as usize;
+        SPEEDS[idx]
+    }
+
+    Point {
+        x: calc(text_rect.left, text_rect.right, down.x, mouse.x),
+        y: calc(text_rect.top, text_rect.bottom, down.y, mouse.y),
+    }
+}
+
 /// Since [`TextBuffer`] creation and management is expensive,
 /// we cache instances of them for reuse between frames.
 /// This is used for [`Context::editline()`].
@@ -337,10 +370,7 @@ pub struct Tui {
     /// Timestamp of the last mouse up event.
     /// Used for tracking double/triple clicks.
     mouse_up_timestamp: std::time::Instant,
-    /// The current mouse state.
     mouse_state: InputMouseState,
-    /// Whether the mouse is currently being dragged.
-    mouse_is_drag: bool,
     /// The number of clicks that have happened in a row.
     /// Gets reset when the mouse was released for a while.
     mouse_click_counter: CoordType,
@@ -411,7 +441,6 @@ impl Tui {
             left_mouse_down_target: 0,
             mouse_up_timestamp: std::time::Instant::now(),
             mouse_state: InputMouseState::None,
-            mouse_is_drag: false,
             mouse_click_counter: 0,
             mouse_hover_node_path: Vec::with_capacity(16),
             mouse_down_node_path: Vec::with_capacity(16),
@@ -529,20 +558,16 @@ impl Tui {
         mem::swap(&mut self.arena_prev, &mut self.arena_next);
         unsafe { self.arena_next.reset(0) };
 
-        // In the input handler below we transformed a mouse up into a release event.
-        // Now, a frame later, we must reset it back to none, to stop it from triggering things.
-        // Same for Scroll events.
-        if self.mouse_state > InputMouseState::Right {
+        if self.mouse_state == InputMouseState::None {
             self.mouse_down_position = Point::MIN;
             self.mouse_down_node_path.clear();
             self.left_mouse_down_target = 0;
-            self.mouse_state = InputMouseState::None;
-            self.mouse_is_drag = false;
         }
 
         let now = std::time::Instant::now();
         let mut input_text = None;
         let mut input_keyboard = None;
+        let mut input_mouse_event = InputMouseEvent::None;
         let mut input_mouse_modifiers = kbmod::NONE;
         let mut input_mouse_click = 0;
         let mut input_scroll_delta = Point { x: 0, y: 0 };
@@ -557,7 +582,11 @@ impl Tui {
         }
 
         match input {
-            None => {}
+            None => {
+                if !input_consumed && self.mouse_state == InputMouseState::Left {
+                    input_mouse_event = InputMouseEvent::Tick;
+                }
+            }
             Some(Input::Resize(resize)) => {
                 assert!(resize.width > 0 && resize.height > 0);
                 assert!(resize.width < 32768 && resize.height < 32768);
@@ -584,122 +613,98 @@ impl Tui {
             Some(Input::Keyboard(keyboard)) => {
                 input_keyboard = Some(keyboard);
             }
-            Some(Input::Mouse(mouse)) => {
-                let mut next_state = mouse.state;
-                let next_position = mouse.position;
-                let mut next_scroll = mouse.scroll;
-                let mouse_down = self.mouse_state == InputMouseState::None
-                    && next_state != InputMouseState::None;
-                let mouse_up = self.mouse_state != InputMouseState::None
-                    && next_state == InputMouseState::None;
-                let is_scroll = next_scroll != Point::default();
-                let is_drag = self.mouse_state == InputMouseState::Left
-                    && next_state == InputMouseState::Left
-                    && next_position != self.mouse_position;
+            Some(Input::Scroll(scroll)) => {
+                self.update_mouse_hover(scroll.position);
 
-                let mut hovered_node = None; // Needed for `mouse_down`
-                let mut focused_node = None; // Needed for `mouse_down` and `is_click`
-                // Roots (aka windows) are ordered in Z order, so we iterate
-                // them in reverse order, from topmost to bottommost.
-                for root in self.prev_tree.iterate_roots_rev() {
-                    // Find the node that contains the cursor.
-                    Tree::visit_all(root, root, true, |node| {
-                        let n = node.borrow();
-                        if !n.outer_clipped.contains(next_position) {
-                            // Skip the entire sub-tree, because it doesn't contain the cursor.
-                            return VisitControl::SkipChildren;
-                        }
-                        hovered_node = Some(node);
-                        if n.attributes.focusable {
-                            focused_node = Some(node);
-                        }
-                        VisitControl::Continue
-                    });
-
-                    // This root/window contains the cursor.
-                    // We don't care about any lower roots.
-                    if hovered_node.is_some() {
-                        break;
-                    }
-
-                    // This root is modal and swallows all clicks,
-                    // no matter whether the click was inside it or not.
-                    if matches!(root.borrow().content, NodeContent::Modal(_)) {
-                        break;
-                    }
+                if self.mouse_state != InputMouseState::None {
+                    self.reset_mouse_clicks();
                 }
 
-                Self::build_node_path(hovered_node, &mut self.mouse_hover_node_path);
+                let mut delta = scroll.delta;
+                delta.x *= 7;
+                delta.y *= 3;
+                if scroll.modifiers.contains(kbmod::ALT) {
+                    delta.x *= 5;
+                    delta.y *= 5;
+                }
 
-                if is_scroll {
-                    next_state = self.mouse_state;
-                    next_scroll.x *= 7;
-                    next_scroll.y *= 3;
-                    if mouse.modifiers.contains(kbmod::ALT) {
-                        next_scroll.x *= 5;
-                        next_scroll.y *= 5;
-                    }
-                } else if is_drag {
-                    self.mouse_is_drag = true;
-                } else if mouse_down {
-                    // Transition from no mouse input to some mouse input --> Record the mouse down position.
+                input_mouse_modifiers = scroll.modifiers;
+                input_scroll_delta = delta;
+                self.mouse_position = scroll.position;
+            }
+            Some(Input::Mouse(mouse)) => {
+                let next_state = mouse.state;
+                let next_position = mouse.position;
+                let focused_node = self.update_mouse_hover(next_position);
+
+                if self.mouse_state == InputMouseState::None && next_state != InputMouseState::None
+                {
                     self.mouse_down_node_path.replace_range(.., &self.mouse_hover_node_path);
 
-                    // On left-mouse-down we change focus.
                     let mut target = 0;
                     if next_state == InputMouseState::Left {
                         target = focused_node.map_or(0, |n| n.borrow().id);
                         Self::build_node_path(focused_node, &mut self.focused_node_path);
-                        self.needs_more_settling(); // See `needs_more_settling()`.
-                    }
+                        self.needs_more_settling();
+                        input_mouse_event = InputMouseEvent::LeftDown;
 
-                    // Double-/Triple-/Etc.-clicks are triggered on mouse-down,
-                    // unlike the first initial click, which is triggered on mouse-up.
-                    if self.mouse_click_counter != 0 {
-                        if self.first_click_target != target
-                            || self.first_click_position != next_position
-                            || (now - self.mouse_up_timestamp)
-                                > std::time::Duration::from_millis(500)
+                        if self.mouse_click_counter != 0
+                            && self.first_click_target == target
+                            && self.first_click_position == next_position
+                            && (now - self.mouse_up_timestamp) <= time::Duration::from_millis(500)
                         {
-                            // If the cursor moved / the focus changed in between, or if the user did a slow click,
-                            // we reset the click counter. On mouse-up it'll transition to a regular click.
-                            self.mouse_click_counter = 0;
-                            self.first_click_position = Point::MIN;
-                            self.first_click_target = 0;
-                        } else {
                             self.mouse_click_counter += 1;
                             input_mouse_click = self.mouse_click_counter;
-                        };
+                        } else {
+                            self.mouse_click_counter = 0;
+                            self.first_click_position = next_position;
+                            self.first_click_target = target;
+                        }
+                    } else {
+                        self.reset_mouse_clicks();
                     }
 
-                    // Gets reset at the start of this function.
                     self.left_mouse_down_target = target;
                     self.mouse_down_position = next_position;
-                } else if mouse_up {
-                    // Transition from some mouse input to no mouse input --> The mouse button was released.
-                    next_state = InputMouseState::Release;
-
+                } else if self.mouse_state != InputMouseState::None
+                    && next_state == InputMouseState::None
+                {
+                    input_mouse_event = InputMouseEvent::Up;
                     let target = focused_node.map_or(0, |n| n.borrow().id);
 
                     if self.left_mouse_down_target == 0 || self.left_mouse_down_target != target {
-                        // If `left_mouse_down_target == 0`, then it wasn't a left-click, in which case
-                        // the target gets reset. Same, if the focus changed in between any clicks.
-                        self.mouse_click_counter = 0;
-                        self.first_click_position = Point::MIN;
-                        self.first_click_target = 0;
+                        self.reset_mouse_clicks();
                     } else if self.mouse_click_counter == 0 {
-                        // No focus change, and no previous clicks? This is an initial, regular click.
-                        self.mouse_click_counter = 1;
-                        self.first_click_position = self.mouse_down_position;
-                        self.first_click_target = target;
-                        input_mouse_click = 1;
+                        if self.first_click_target != 0 {
+                            input_mouse_click = 1;
+                        }
+                        if self.first_click_position == next_position {
+                            self.mouse_click_counter = 1;
+                        } else {
+                            self.reset_mouse_clicks();
+                        }
                     }
 
                     self.mouse_up_timestamp = now;
+                } else if self.mouse_state != InputMouseState::None
+                    && next_state != InputMouseState::None
+                {
+                    if next_state != self.mouse_state {
+                        self.left_mouse_down_target = 0;
+                        self.reset_mouse_clicks();
+                    } else if next_position != self.mouse_position {
+                        if self.mouse_click_counter != 0 {
+                            self.reset_mouse_clicks();
+                        } else {
+                            self.first_click_position = Point::MIN;
+                        }
+                        if next_state == InputMouseState::Left {
+                            input_mouse_event = InputMouseEvent::Move;
+                        }
+                    }
                 }
 
                 input_mouse_modifiers = mouse.modifiers;
-                input_scroll_delta = next_scroll;
                 self.mouse_position = next_position;
                 self.mouse_state = next_state;
             }
@@ -721,6 +726,7 @@ impl Tui {
 
             input_text,
             input_keyboard,
+            input_mouse_event,
             input_mouse_modifiers,
             input_mouse_click,
             input_scroll_delta,
@@ -844,6 +850,42 @@ impl Tui {
             let outer = root.outer;
             root.layout_children(outer);
         }
+    }
+
+    fn reset_mouse_clicks(&mut self) {
+        self.mouse_click_counter = 0;
+        self.first_click_position = Point::MIN;
+        self.first_click_target = 0;
+    }
+
+    fn update_mouse_hover(&mut self, position: Point) -> Option<&'static NodeCell<'static>> {
+        let mut hovered_node = None;
+        let mut focused_node = None;
+
+        for root in self.prev_tree.iterate_roots_rev() {
+            Tree::visit_all(root, root, true, |node| {
+                let n = node.borrow();
+                if !n.outer_clipped.contains(position) {
+                    return VisitControl::SkipChildren;
+                }
+                hovered_node = Some(node);
+                if n.attributes.focusable {
+                    focused_node = Some(node);
+                }
+                VisitControl::Continue
+            });
+
+            if hovered_node.is_some() {
+                break;
+            }
+
+            if matches!(root.borrow().content, NodeContent::Modal(_)) {
+                break;
+            }
+        }
+
+        Self::build_node_path(hovered_node, &mut self.mouse_hover_node_path);
+        focused_node
     }
 
     fn build_node_path(node: Option<&NodeCell>, path: &mut Vec<u64>) {
@@ -1396,6 +1438,7 @@ pub struct Context<'a, 'input> {
     input_text: Option<&'input str>,
     /// Current keyboard input, if any.
     input_keyboard: Option<InputKey>,
+    input_mouse_event: InputMouseEvent,
     input_mouse_modifiers: InputKeyMod,
     input_mouse_click: CoordType,
     /// By how much the mouse wheel was scrolled since the last frame.
@@ -2272,97 +2315,83 @@ impl<'a> Context<'a, '_> {
             return false;
         }
 
-        let mut tb = tc.buffer.borrow_mut();
-        let tb = &mut *tb;
-        let mut make_cursor_visible = false;
-        let mut change_preferred_column = false;
+        let inner = node_prev.inner;
+        let select_rect = Rect {
+            left: inner.left,
+            top: inner.top,
+            right: inner.right - !single_line as CoordType,
+            bottom: inner.bottom,
+        };
+        let text_rect = Rect {
+            left: select_rect.left + tc.buffer.borrow().margin_width(),
+            top: select_rect.top,
+            right: select_rect.right,
+            bottom: select_rect.bottom,
+        };
+        let track_rect = Rect {
+            left: text_rect.right,
+            top: inner.top,
+            right: inner.right,
+            bottom: inner.bottom,
+        };
+        let active_left_down = self.tui.mouse_state == InputMouseState::Left
+            && self.tui.was_mouse_down_on_node(node_prev.id)
+            && self.tui.is_node_focused(node_prev.id);
 
-        // Scrolling works even if the node isn't focused.
         if self.input_scroll_delta != Point::default()
-            && self.tui.was_mouse_hover_on_node(node_prev.id)
+            && (active_left_down
+                || (self.tui.mouse_state != InputMouseState::Left
+                    && self.tui.was_mouse_hover_on_node(node_prev.id)))
         {
+            let old_scroll = tc.scroll_offset;
             tc.scroll_offset.x += self.input_scroll_delta.x;
             tc.scroll_offset.y += self.input_scroll_delta.y;
-            self.set_input_consumed();
-            return make_cursor_visible;
-        } else if self.tui.mouse_state != InputMouseState::None
-            && self.tui.is_node_focused(node_prev.id)
-        {
-            let mouse = self.tui.mouse_position;
-            let inner = node_prev.inner;
-            let select_rect = Rect {
-                left: inner.left,
-                top: inner.top,
-                // Multi-line areas have a 1-column scrollbar on the right.
-                right: inner.right - !single_line as CoordType,
-                bottom: inner.bottom,
-            };
-            let text_rect = Rect {
-                // The text area has a left margin for line numbers.
-                left: select_rect.left + tb.margin_width(),
-                top: select_rect.top,
-                right: select_rect.right,
-                bottom: select_rect.bottom,
-            };
-            let track_rect = Rect {
-                left: text_rect.right,
-                top: inner.top,
-                right: inner.right,
-                bottom: inner.bottom,
-            };
-            let pos = Point {
-                x: mouse.x - inner.left - tb.margin_width() + tc.scroll_offset.x,
-                y: mouse.y - inner.top + tc.scroll_offset.y,
-            };
+            self.textarea_adjust_scroll_offset(tc);
 
-            if select_rect.contains(self.tui.mouse_down_position) {
-                if self.tui.mouse_is_drag {
-                    tb.selection_update_visual(pos);
-                    tc.preferred_column = tb.cursor_visual_pos().x;
-
-                    let height = inner.height();
-
-                    // If the editor is only 1 line tall we can't possibly scroll up or down.
-                    if height >= 2 {
-                        fn calc(
-                            min: CoordType,
-                            max: CoordType,
-                            down: CoordType,
-                            mouse: CoordType,
-                        ) -> CoordType {
-                            // Otherwise, the scroll zone is up to 3 lines at the top/bottom.
-                            let zone_height = ((max - min) / 2).min(3);
-
-                            // The .y positions where the scroll zones begin:
-                            // Mouse coordinates above top and below bottom respectively.
-                            let scroll_min = down.min(min + zone_height);
-                            let scroll_max = down.max(max - zone_height - 1);
-
-                            // Calculate the delta for scrolling up or down.
-                            let delta_min = (mouse - scroll_min).clamp(-zone_height, 0);
-                            let delta_max = (mouse - scroll_max).clamp(0, zone_height);
-
-                            // If I didn't mess up my logic here, only one of the two values can possibly be !=0.
-                            let idx = 3 + delta_min + delta_max;
-
-                            const SPEEDS: [CoordType; 7] = [-9, -3, -1, 0, 1, 3, 9];
-                            let idx = idx.clamp(0, SPEEDS.len() as CoordType - 1) as usize;
-                            SPEEDS[idx]
-                        }
-
-                        let down = self.tui.mouse_down_position;
-                        let delta_x = calc(text_rect.left, text_rect.right, down.x, mouse.x);
-                        let delta_y = calc(text_rect.top, text_rect.bottom, down.y, mouse.y);
-
-                        tc.scroll_offset.x += delta_x;
-                        tc.scroll_offset.y += delta_y;
-
-                        if delta_x != 0 || delta_y != 0 {
-                            self.tui.read_timeout = time::Duration::from_millis(25);
-                        }
+            if active_left_down {
+                if select_rect.contains(self.tui.mouse_down_position) {
+                    let mouse = self.tui.mouse_position;
+                    if tc.scroll_offset != old_scroll {
+                        let pos = Point {
+                            x: mouse.x - text_rect.left + tc.scroll_offset.x,
+                            y: mouse.y - inner.top + tc.scroll_offset.y,
+                        };
+                        let mut tb = tc.buffer.borrow_mut();
+                        tb.selection_update_visual(pos);
+                        tc.preferred_column = tb.cursor_visual_pos().x;
                     }
-                } else if !text_rect.contains(self.tui.mouse_down_position) {
-                    if self.tui.mouse_state == InputMouseState::Left {
+
+                    let auto_delta = textarea_auto_scroll_delta(
+                        inner,
+                        text_rect,
+                        self.tui.mouse_down_position,
+                        mouse,
+                    );
+                    if auto_delta != Point::default() {
+                        self.tui.read_timeout = time::Duration::from_millis(25);
+                    }
+                } else if tc.scroll_offset_y_drag_start != CoordType::MIN {
+                    tc.scroll_offset_y_drag_start += tc.scroll_offset.y - old_scroll.y;
+                }
+            }
+
+            self.set_input_consumed();
+            return false;
+        }
+
+        match self.input_mouse_event {
+            InputMouseEvent::LeftDown if active_left_down => {
+                let mouse = self.tui.mouse_position;
+                let mut make_cursor_visible = false;
+
+                if select_rect.contains(self.tui.mouse_down_position) {
+                    let pos = Point {
+                        x: mouse.x - text_rect.left + tc.scroll_offset.x,
+                        y: mouse.y - inner.top + tc.scroll_offset.y,
+                    };
+                    let mut tb = tc.buffer.borrow_mut();
+
+                    if !text_rect.contains(self.tui.mouse_down_position) {
                         let y = if tb.is_word_wrap_enabled() {
                             tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
                             tb.cursor_logical_pos().y
@@ -2371,17 +2400,14 @@ impl<'a> Context<'a, '_> {
                         };
                         tb.cursor_move_to_logical(Point { x: 0, y });
                         tb.selection_update_logical(Point { x: 0, y: y + 1 });
-                    }
-                } else {
-                    match self.input_mouse_click {
-                        5.. => {}
-                        4 => tb.select_all(),
-                        3 => tb.select_line(),
-                        2 => tb.select_word(),
-                        _ => match self.tui.mouse_state {
-                            InputMouseState::Left => {
+                    } else {
+                        match self.input_mouse_click {
+                            5.. => {}
+                            4 => tb.select_all(),
+                            3 => tb.select_line(),
+                            2 => tb.select_word(),
+                            _ => {
                                 if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
-                                    // TODO: Untested because Windows Terminal surprisingly doesn't support Shift+Click.
                                     tb.selection_update_visual(pos);
                                 } else {
                                     tb.cursor_move_to_visual(pos);
@@ -2389,39 +2415,84 @@ impl<'a> Context<'a, '_> {
                                 tc.preferred_column = tb.cursor_visual_pos().x;
                                 make_cursor_visible = true;
                             }
-                            _ => return false,
-                        },
-                    }
-                }
-            } else if track_rect.contains(self.tui.mouse_down_position) {
-                if self.tui.mouse_state == InputMouseState::Release {
-                    tc.scroll_offset_y_drag_start = CoordType::MIN;
-                } else if self.tui.mouse_is_drag {
-                    if tc.scroll_offset_y_drag_start == CoordType::MIN {
-                        tc.scroll_offset_y_drag_start = tc.scroll_offset.y;
+                        }
                     }
 
-                    // The textarea supports 1 height worth of "scrolling beyond the end".
-                    // `track_height` is the same as the viewport height.
-                    let scrollable_height = tb.visual_line_count() - 1;
-
-                    if scrollable_height > 0 {
-                        let trackable = track_rect.height() - tc.thumb_height;
-                        let delta_y = mouse.y - self.tui.mouse_down_position.y;
-                        tc.scroll_offset.y = tc.scroll_offset_y_drag_start
-                            + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
-                                as CoordType;
-                    }
+                    self.set_input_consumed();
+                    return make_cursor_visible;
+                } else if track_rect.contains(self.tui.mouse_down_position) {
+                    tc.scroll_offset_y_drag_start = tc.scroll_offset.y;
+                    self.set_input_consumed();
+                    return false;
                 }
             }
+            InputMouseEvent::Move | InputMouseEvent::Tick if active_left_down => {
+                let mouse = self.tui.mouse_position;
 
-            self.set_input_consumed();
-            return make_cursor_visible;
+                if select_rect.contains(self.tui.mouse_down_position) {
+                    let auto_delta = textarea_auto_scroll_delta(
+                        inner,
+                        text_rect,
+                        self.tui.mouse_down_position,
+                        mouse,
+                    );
+                    if self.input_mouse_event == InputMouseEvent::Move
+                        || auto_delta != Point::default()
+                    {
+                        if auto_delta != Point::default() {
+                            tc.scroll_offset.x += auto_delta.x;
+                            tc.scroll_offset.y += auto_delta.y;
+                            self.textarea_adjust_scroll_offset(tc);
+                            self.tui.read_timeout = time::Duration::from_millis(25);
+                        }
+
+                        let pos = Point {
+                            x: mouse.x - text_rect.left + tc.scroll_offset.x,
+                            y: mouse.y - inner.top + tc.scroll_offset.y,
+                        };
+                        let mut tb = tc.buffer.borrow_mut();
+                        tb.selection_update_visual(pos);
+                        tc.preferred_column = tb.cursor_visual_pos().x;
+
+                        self.set_input_consumed();
+                        return false;
+                    }
+                } else if tc.scroll_offset_y_drag_start != CoordType::MIN
+                    && self.input_mouse_event == InputMouseEvent::Move
+                {
+                    let scrollable_height = tc.buffer.borrow().visual_line_count() - 1;
+                    if scrollable_height > 0 {
+                        let trackable = track_rect.height() - tc.thumb_height;
+                        if trackable > 0 {
+                            let delta_y = mouse.y - self.tui.mouse_down_position.y;
+                            tc.scroll_offset.y = tc.scroll_offset_y_drag_start
+                                + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
+                                    as CoordType;
+                        }
+                    }
+
+                    self.set_input_consumed();
+                    return false;
+                }
+            }
+            InputMouseEvent::Up if self.tui.was_mouse_down_on_node(node_prev.id) => {
+                tc.scroll_offset_y_drag_start = CoordType::MIN;
+                if self.tui.left_mouse_down_target != 0 {
+                    self.set_input_consumed();
+                    return false;
+                }
+            }
+            _ => {}
         }
 
         if !tc.has_focus {
             return false;
         }
+
+        let mut tb = tc.buffer.borrow_mut();
+        let tb = &mut *tb;
+        let mut make_cursor_visible = false;
+        let mut change_preferred_column = false;
 
         let mut write: &[u8] = &[];
 
@@ -2927,53 +2998,67 @@ impl<'a> Context<'a, '_> {
 
         if !self.input_consumed {
             let container_rect = prev_container.inner;
+            let track_rect = Rect {
+                left: container_rect.right,
+                top: container_rect.top,
+                right: container_rect.right + 1,
+                bottom: container_rect.bottom,
+            };
 
             if self.input_scroll_delta != Point::default()
-                && self.tui.was_mouse_hover_on_subtree(&prev_container)
+                && (sc.scroll_offset_y_drag_start != CoordType::MIN
+                    || self.tui.was_mouse_hover_on_subtree(&prev_container))
             {
+                let old_scroll_y = sc.scroll_offset.y;
                 sc.scroll_offset.x += self.input_scroll_delta.x;
                 sc.scroll_offset.y += self.input_scroll_delta.y;
+                if sc.scroll_offset_y_drag_start != CoordType::MIN {
+                    let content_height =
+                        prev_container.children.first.unwrap().borrow().inner.height();
+                    let max_y = (content_height - container_rect.height()).max(0);
+                    sc.scroll_offset.y = sc.scroll_offset.y.clamp(0, max_y);
+                    sc.scroll_offset_y_drag_start += sc.scroll_offset.y - old_scroll_y;
+                }
                 self.set_input_consumed();
-            } else if self.tui.mouse_state != InputMouseState::None {
-                match self.tui.mouse_state {
-                    InputMouseState::Left if self.tui.mouse_is_drag => {
-                        // We don't need to look up the previous track node,
-                        // since it has a fixed size based on the container size.
-                        let track_rect = Rect {
-                            left: container_rect.right,
-                            top: container_rect.top,
-                            right: container_rect.right + 1,
-                            bottom: container_rect.bottom,
-                        };
-                        if track_rect.contains(self.tui.mouse_down_position) {
-                            if sc.scroll_offset_y_drag_start == CoordType::MIN {
-                                sc.scroll_offset_y_drag_start = sc.scroll_offset.y;
-                            }
+            } else {
+                match self.input_mouse_event {
+                    InputMouseEvent::LeftDown
+                        if track_rect.contains(self.tui.mouse_down_position) =>
+                    {
+                        sc.scroll_offset_y_drag_start = sc.scroll_offset.y;
+                        self.set_input_consumed();
+                    }
+                    InputMouseEvent::Move
+                        if self.tui.mouse_state == InputMouseState::Left
+                            && sc.scroll_offset_y_drag_start != CoordType::MIN =>
+                    {
+                        let content = prev_container.children.first.unwrap().borrow();
+                        let content_height = content.inner.height();
+                        let track_height = track_rect.height();
+                        let scrollable_height = content_height - track_height;
 
-                            let content = prev_container.children.first.unwrap().borrow();
-                            let content_rect = content.inner;
-                            let content_height = content_rect.height();
-                            let track_height = track_rect.height();
-                            let scrollable_height = content_height - track_height;
-
-                            if scrollable_height > 0 {
-                                let trackable = track_height - sc.thumb_height;
+                        if scrollable_height > 0 {
+                            let trackable = track_height - sc.thumb_height;
+                            if trackable > 0 {
                                 let delta_y =
                                     self.tui.mouse_position.y - self.tui.mouse_down_position.y;
                                 sc.scroll_offset.y = sc.scroll_offset_y_drag_start
                                     + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
                                         as CoordType;
                             }
-
-                            self.set_input_consumed();
                         }
+
+                        self.set_input_consumed();
                     }
-                    InputMouseState::Release => {
+                    InputMouseEvent::Up => {
                         sc.scroll_offset_y_drag_start = CoordType::MIN;
                     }
                     _ => {}
                 }
-            } else if self.tui.is_subtree_focused_alt(container_id, container_depth)
+            }
+
+            if !self.input_consumed
+                && self.tui.is_subtree_focused_alt(container_id, container_depth)
                 && let Some(key) = self.input_keyboard
             {
                 match key {
@@ -4134,5 +4219,391 @@ impl<'a> Node<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Once;
+
+    use super::*;
+    use crate::vt;
+
+    static ARENA_INIT: Once = Once::new();
+
+    struct Harness {
+        tui: Tui,
+        vt_parser: vt::Parser,
+        input_parser: input::Parser,
+    }
+
+    impl Harness {
+        fn new(width: CoordType, height: CoordType) -> Self {
+            ARENA_INIT.call_once(|| {
+                crate::arena::init(16 * MEBI).unwrap();
+            });
+            let mut tui = Tui::new().unwrap();
+            tui.set_size(Size { width, height });
+            Self { tui, vt_parser: vt::Parser::new(), input_parser: input::Parser::new() }
+        }
+
+        fn settle(&mut self, draw: &mut impl FnMut(&mut Context)) {
+            while self.tui.needs_settling() {
+                let mut ctx = self.tui.create_context(None);
+                draw(&mut ctx);
+            }
+        }
+
+        fn init(&mut self, draw: &mut impl FnMut(&mut Context)) {
+            {
+                let mut ctx = self.tui.create_context(Some(Input::Resize(self.tui.size())));
+                draw(&mut ctx);
+            }
+            self.settle(draw);
+        }
+
+        fn feed_vt(&mut self, raw: &str, draw: &mut impl FnMut(&mut Context)) {
+            let vt_iter = self.vt_parser.parse(raw);
+            let mut input_iter = self.input_parser.parse(vt_iter);
+
+            while {
+                let input = input_iter.next();
+                let more = input.is_some();
+                {
+                    let mut ctx = self.tui.create_context(input);
+                    draw(&mut ctx);
+                }
+                more
+            } {}
+
+            self.settle(draw);
+        }
+
+        fn feed_empty_read(&mut self, draw: &mut impl FnMut(&mut Context)) {
+            {
+                let mut ctx = self.tui.create_context(None);
+                draw(&mut ctx);
+            }
+            self.settle(draw);
+        }
+    }
+
+    fn make_buffer(lines: usize, margin: bool) -> RcTextBuffer {
+        let buf = TextBuffer::new_rc(false).unwrap();
+        {
+            let mut tb = buf.borrow_mut();
+            tb.set_crlf(false);
+            tb.set_margin_enabled(margin);
+            let mut text = String::new();
+            for i in 0..lines {
+                text.push_str(&format!("line {i:02} alpha beta gamma\n"));
+            }
+            tb.write_raw(text.as_bytes());
+            tb.cursor_move_to_logical(Point { x: 0, y: 0 });
+        }
+        buf
+    }
+
+    fn selection_points(buf: &RcTextBuffer) -> Option<(Point, Point)> {
+        buf.borrow().selection_range().map(|(a, b)| (a.logical_pos, b.logical_pos))
+    }
+
+    fn draw_editor_only(ctx: &mut Context, buf: &RcTextBuffer) {
+        let size = ctx.size();
+        ctx.textarea("textarea", buf.clone());
+        ctx.inherit_focus();
+        ctx.attr_intrinsic_size(size);
+    }
+
+    #[test]
+    fn mouse_down_then_wheel_scroll_selects_from_mouse_down() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 3 });
+        assert_eq!(selection_points(&buf), None);
+
+        h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 6 });
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 6 })));
+
+        h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 9 });
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 9 })));
+
+        h.feed_vt("\x1b[<64;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 6 });
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 6 })));
+
+        h.feed_vt("\x1b[<64;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 3 });
+        assert_eq!(selection_points(&buf), None);
+
+        h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        h.feed_vt("\x1b[<0;6;4m", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 6 })));
+    }
+
+    #[test]
+    fn mouse_down_scroll_then_drag_preserves_initial_anchor() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;4M", &mut draw);
+        h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        h.feed_vt("\x1b[<32;9;6M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 8, y: 8 });
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 8, y: 8 })));
+
+        h.feed_vt("\x1b[<0;9;6m", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 8, y: 8 })));
+    }
+
+    #[test]
+    fn mouse_down_on_unfocused_textarea_then_scroll_anchors_at_mouse_down() {
+        let mut h = Harness::new(80, 11);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| {
+            let size = ctx.size();
+            ctx.button("top-btn", "Top", ButtonStyle::default());
+            ctx.inherit_focus();
+            ctx.textarea("textarea", buf.clone());
+            ctx.attr_intrinsic_size(Size { width: size.width, height: size.height - 1 });
+        };
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;5M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 3 });
+
+        h.feed_vt("\x1b[<65;6;5M", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 6 })));
+    }
+
+    #[test]
+    fn empty_wakeup_and_same_cell_motion_preserve_scroll_selection_anchor() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;4M", &mut draw);
+        h.feed_empty_read(&mut draw);
+        h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        h.feed_empty_read(&mut draw);
+        h.feed_vt("\x1b[<32;6;4M", &mut draw);
+
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 6 });
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 3 }, Point { x: 5, y: 6 })));
+    }
+
+    #[test]
+    fn clamped_scroll_at_bounds_creates_no_phantom_selection() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;4M", &mut draw);
+        h.feed_vt("\x1b[<64;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 3 });
+        assert_eq!(selection_points(&buf), None);
+        h.feed_vt("\x1b[<0;6;4m", &mut draw);
+
+        h.feed_vt("\x1b[<0;11;4M\x1b[<0;11;4m\x1b[<0;11;4M", &mut draw);
+        let word_sel = selection_points(&buf);
+        assert_eq!(word_sel, Some((Point { x: 8, y: 3 }, Point { x: 13, y: 3 })));
+        h.feed_vt("\x1b[<64;11;4M", &mut draw);
+        assert_eq!(selection_points(&buf), word_sel);
+        h.feed_vt("\x1b[<0;11;4m", &mut draw);
+
+        for _ in 0..15 {
+            h.feed_vt("\x1b[<65;6;4M", &mut draw);
+        }
+        h.feed_vt("\x1b[<0;6;1M", &mut draw);
+        let cursor_at_bottom = buf.borrow().cursor_logical_pos();
+        h.feed_vt("\x1b[<65;6;1M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), cursor_at_bottom);
+        assert_eq!(selection_points(&buf), None);
+    }
+
+    #[test]
+    fn margin_click_scroll_and_post_scroll_click_counter() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, true);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;1;4M", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 0, y: 3 }, Point { x: 0, y: 4 })));
+
+        h.feed_vt("\x1b[<65;1;4M", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 0, y: 3 }, Point { x: 0, y: 6 })));
+        h.feed_vt("\x1b[<0;1;4m", &mut draw);
+
+        let text_x = buf.borrow().margin_width() + 9;
+        let down = format!("\x1b[<0;{text_x};4M");
+        let scroll = format!("\x1b[<65;{text_x};4M");
+        let up = format!("\x1b[<0;{text_x};4m");
+
+        h.feed_vt(&down, &mut draw);
+        h.feed_vt(&scroll, &mut draw);
+        h.feed_vt(&up, &mut draw);
+
+        h.feed_vt(&down, &mut draw);
+        h.feed_vt(&up, &mut draw);
+        assert_eq!(selection_points(&buf), None);
+    }
+
+    #[test]
+    fn edge_auto_scroll_tick_and_concurrent_wheel_scroll() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(60, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;3M", &mut draw);
+        h.feed_vt("\x1b[<32;6;10M", &mut draw);
+        assert_eq!(h.tui.read_timeout(), time::Duration::from_millis(25));
+        let after_move = buf.borrow().cursor_logical_pos();
+        assert!(after_move.y > 9);
+
+        h.feed_empty_read(&mut draw);
+        assert_eq!(h.tui.read_timeout(), time::Duration::from_millis(25));
+        let after_tick = buf.borrow().cursor_logical_pos();
+        assert!(after_tick.y > after_move.y);
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 2 }, after_tick)));
+
+        h.feed_vt("\x1b[<65;6;10M", &mut draw);
+        assert_eq!(h.tui.read_timeout(), time::Duration::from_millis(25));
+        let after_wheel = buf.borrow().cursor_logical_pos();
+        assert!(after_wheel.y > after_tick.y);
+        assert_eq!(selection_points(&buf), Some((Point { x: 5, y: 2 }, after_wheel)));
+    }
+
+    #[test]
+    fn button_click_with_jitter_and_menubar_toggle() {
+        use std::cell::Cell;
+
+        let mut h = Harness::new(80, 10);
+        let clicks = Cell::new(0usize);
+        let menu_open = Cell::new(false);
+
+        let mut draw = |ctx: &mut Context| {
+            ctx.menubar_begin();
+            let open = ctx.menubar_menu_begin("File", 'F');
+            menu_open.set(open);
+            if open {
+                ctx.menubar_menu_button("Exit", 'X', vk::NULL);
+                ctx.menubar_menu_end();
+            }
+            ctx.menubar_end();
+
+            if ctx.button("action", "Click", ButtonStyle::default()) {
+                clicks.set(clicks.get() + 1);
+            }
+        };
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;3;2m", &mut draw);
+        assert_eq!(clicks.get(), 1);
+
+        h.feed_vt("\x1b[<0;2;2M\x1b[<32;2;5M\x1b[<0;2;5m", &mut draw);
+        assert_eq!(clicks.get(), 1);
+
+        h.feed_vt("\x1b[<0;2;1M\x1b[<0;2;1m", &mut draw);
+        assert!(menu_open.get());
+
+        h.feed_vt("\x1b[<0;2;1M\x1b[<0;2;1m", &mut draw);
+        assert!(!menu_open.get());
+
+        clicks.set(0);
+        h.feed_vt("\x1b[<0;2;2M\x1b[<0;2;2m\x1b[<0;2;2M\x1b[<32;3;2M\x1b[<0;3;2m", &mut draw);
+        assert_eq!(clicks.get(), 2);
+    }
+
+    #[test]
+    fn double_click_then_wheel_scroll_extends_from_word_start() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;11;4M\x1b[<0;11;4m\x1b[<0;11;4M", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 8, y: 3 }, Point { x: 13, y: 3 })));
+
+        h.feed_vt("\x1b[<65;11;4M", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 8, y: 3 }, Point { x: 10, y: 6 })));
+
+        h.feed_vt("\x1b[<0;11;4m", &mut draw);
+        assert_eq!(selection_points(&buf), Some((Point { x: 8, y: 3 }, Point { x: 10, y: 6 })));
+    }
+
+    #[test]
+    fn held_mouse_button_does_not_swallow_keyboard_input() {
+        let mut h = Harness::new(80, 10);
+        let buf = make_buffer(30, false);
+        let mut draw = |ctx: &mut Context| draw_editor_only(ctx, &buf);
+        h.init(&mut draw);
+
+        h.feed_vt("\x1b[<0;6;4M", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 5, y: 3 });
+
+        h.feed_vt("\x1b[C", &mut draw);
+        assert_eq!(buf.borrow().cursor_logical_pos(), Point { x: 6, y: 3 });
+
+        h.feed_vt("\x1b[<0;6;4m", &mut draw);
+    }
+
+    #[test]
+    fn scrollarea_thumb_drag_and_wheel_scroll() {
+        let mut h = Harness::new(40, 6);
+        let mut draw = |ctx: &mut Context| {
+            ctx.scrollarea_begin("scroll", Size { width: 40, height: 6 });
+            for i in 0..30 {
+                ctx.next_block_id_mixin(i);
+                ctx.label("row", "item");
+            }
+            ctx.scrollarea_end();
+        };
+        h.init(&mut draw);
+
+        let scroll_y = |tui: &Tui| {
+            for root in tui.prev_tree.iterate_roots() {
+                let mut found = None;
+                Tree::visit_all(root, root, true, |node| {
+                    if let NodeContent::Scrollarea(sc) = &node.borrow().content {
+                        found = Some(sc.scroll_offset.y);
+                        return VisitControl::SkipChildren;
+                    }
+                    VisitControl::Continue
+                });
+                if let Some(y) = found {
+                    return y;
+                }
+            }
+            panic!("scrollarea node not found");
+        };
+
+        assert_eq!(scroll_y(&h.tui), 0);
+        h.feed_vt("\x1b[<65;5;2M", &mut draw);
+        assert_eq!(scroll_y(&h.tui), 3);
+
+        h.feed_vt("\x1b[<0;40;1M\x1b[<32;40;3M", &mut draw);
+        let after_drag = scroll_y(&h.tui);
+        assert!(after_drag > 3);
+
+        h.feed_vt("\x1b[<65;40;3M", &mut draw);
+        let after_wheel = scroll_y(&h.tui);
+        assert!(after_wheel > after_drag);
+
+        h.feed_vt("\x1b[<32;40;4M", &mut draw);
+        assert!(scroll_y(&h.tui) >= after_wheel);
+
+        h.feed_vt("\x1b[<0;40;4m", &mut draw);
     }
 }
