@@ -6,7 +6,6 @@ use edit::helpers::*;
 use edit::icu;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
-use stdext::string_from_utf8_lossy_owned;
 
 use crate::localization::*;
 use crate::state::*;
@@ -196,6 +195,9 @@ pub fn draw_handle_save(ctx: &mut Context, state: &mut State) {
         if doc.path.is_some() {
             if let Err(err) = doc.save(None) {
                 error_log_add(ctx, state, err);
+                // Don't keep trying to close the document (or exit) if it couldn't be saved.
+                state.wants_exit = false;
+                state.wants_close = false;
             }
         } else {
             // No path? Show the file picker.
