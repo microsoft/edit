@@ -1,16 +1,18 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use edit::arena::scratch_arena;
+use edit::collections::BVec;
 use edit::framebuffer::IndexedColor;
 use edit::helpers::*;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
 use edit::{icu, path};
-use stdext::arena::scratch_arena;
 
 use crate::localization::*;
 use crate::state::*;
@@ -66,6 +68,7 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
 
             if ctx.contains_focus() {
                 if name_changed && ctx.is_focused() {
+                    state.file_picker_pending_name_is_typed = true;
                     update_autocomplete_suggestions(state);
                 }
             } else if !state.file_picker_autocomplete.is_empty() {
@@ -95,6 +98,7 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
                         let sel = ctx.list_item(false, suggestion.as_str());
                         if sel != ListSelection::Unchanged {
                             state.file_picker_pending_name = suggestion.as_path().into();
+                            state.file_picker_pending_name_is_typed = false;
                         }
                         if sel == ListSelection::Activated {
                             autocomplete_done = true;
@@ -157,9 +161,14 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
                     match ctx.list_item(false, entry.as_str()) {
                         ListSelection::Unchanged => {}
                         ListSelection::Selected => {
-                            state.file_picker_pending_name = entry.as_path().into()
+                            state.file_picker_pending_name = entry.as_path().into();
+                            state.file_picker_pending_name_is_typed = false;
                         }
-                        ListSelection::Activated => activated = true,
+                        ListSelection::Activated => {
+                            state.file_picker_pending_name = entry.as_path().into();
+                            state.file_picker_pending_name_is_typed = false;
+                            activated = true;
+                        }
                     }
                     ctx.attr_overflow(Overflow::TruncateMiddle);
                 }
@@ -189,6 +198,10 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         }
     }
     if ctx.modal_end() {
+        // Cancelling the picker also cancels closing the document (or exiting) if we're
+        // here because the unsaved changes dialog asked to save it first.
+        state.wants_exit = false;
+        state.wants_close = false;
         done = true;
     }
 
@@ -259,6 +272,7 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
     if done {
         state.wants_file_picker = StateFilePicker::None;
         state.file_picker_pending_name = Default::default();
+        state.file_picker_pending_name_is_typed = false;
         state.file_picker_entries = Default::default();
         state.file_picker_overwrite_warning = Default::default();
         state.file_picker_autocomplete = Default::default();
@@ -268,7 +282,13 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
 // Returns Some(path) if the path refers to a file.
 fn draw_file_picker_update_path(state: &mut State) -> Option<PathBuf> {
     let old_path = state.file_picker_pending_dir.as_path();
-    let path = old_path.join(&state.file_picker_pending_name);
+    // Only typed paths get expanded. This ensures that explicitly picking a file
+    // named "$HOME.txt", doesn't expand `$HOME`, making opening it impossible.
+    let path = old_path.join(if state.file_picker_pending_name_is_typed {
+        path::expand(&state.file_picker_pending_name)
+    } else {
+        Cow::Borrowed(state.file_picker_pending_name.as_path())
+    });
     let path = path::normalize(&path);
 
     let (dir, name) = if path.is_dir() {
@@ -298,6 +318,7 @@ fn draw_file_picker_update_path(state: &mut State) -> Option<PathBuf> {
     }
 
     state.file_picker_pending_name = name;
+    state.file_picker_pending_name_is_typed = false;
     if state.file_picker_pending_name.as_os_str().is_empty() { None } else { Some(path) }
 }
 
@@ -341,17 +362,10 @@ fn draw_dialog_saveas_refresh_files(state: &mut State) {
     }
 
     for entries in &mut dirs_files[1..] {
-        entries.sort_by(|a, b| {
+        entries.sort_unstable_by(|a, b| {
             let a = a.as_bytes();
             let b = b.as_bytes();
-
-            let a_is_dir = a.last() == Some(&b'/');
-            let b_is_dir = b.last() == Some(&b'/');
-
-            match b_is_dir.cmp(&a_is_dir) {
-                Ordering::Equal => icu::compare_strings(a, b),
-                other => other,
-            }
+            icu::compare_strings(a, b)
         });
     }
 
@@ -376,9 +390,10 @@ fn update_autocomplete_suggestions(state: &mut State) {
     // The problem is finding the upper bound. Here I'm using a trick:
     // By appending U+10FFFF (the highest possible Unicode code point)
     // we create a needle that naturally yields an upper bound.
-    let mut needle_upper_bound = Vec::with_capacity_in(needle.len() + 4, &*scratch);
-    needle_upper_bound.extend_from_slice(needle);
-    needle_upper_bound.extend_from_slice(b"\xf4\x8f\xbf\xbf");
+    let mut needle_upper_bound = BVec::empty();
+    needle_upper_bound.reserve(&*scratch, needle.len() + 4);
+    needle_upper_bound.extend_from_slice(&*scratch, needle);
+    needle_upper_bound.extend_from_slice(&*scratch, b"\xf4\x8f\xbf\xbf");
 
     if let Some(dirs_files) = &state.file_picker_entries {
         'outer: for entries in &dirs_files[1..] {

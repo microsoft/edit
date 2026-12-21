@@ -89,10 +89,10 @@
 //! # Example
 //!
 //! ```
+//! use edit::arena::{self, arena_format};
 //! use edit::helpers::Size;
 //! use edit::input::Input;
 //! use edit::tui::*;
-//! use stdext::{arena, arena_format};
 //!
 //! struct State {
 //!     counter: i32,
@@ -143,30 +143,27 @@
 //! }
 //! ```
 
-use std::arch::breakpoint;
 #[cfg(debug_assertions)]
 use std::collections::HashSet;
-use std::fmt::Write as _;
-use std::{iter, mem, ptr, time};
+use std::{io, iter, mem, ptr, time};
 
-use stdext::arena::{Arena, ArenaString, scratch_arena};
-use stdext::arena_format;
-
+use crate::arena::{Arena, arena_format, arena_write_fmt, scratch_arena};
 use crate::buffer::{CursorMovement, MoveLineDirection, RcTextBuffer, TextBuffer, TextBufferCell};
 use crate::cell::*;
 use crate::clipboard::Clipboard;
+use crate::collections::{BString, BVec};
 use crate::document::WriteableDocument;
 use crate::framebuffer::{Attributes, Framebuffer, INDEXED_COLORS_COUNT, IndexedColor};
 use crate::hash::*;
 use crate::helpers::*;
 use crate::input::{InputKeyMod, kbmod, vk};
 use crate::oklab::StraightRgba;
-use crate::{apperr, input, simd, unicode};
+use crate::{input, simd, unicode};
 
 const ROOT_ID: u64 = 0x14057B7EF767814F; // Knuth's MMIX constant
 const SHIFT_TAB: InputKey = vk::TAB.with_modifiers(kbmod::SHIFT);
 const KBMOD_FOR_WORD_NAV: InputKeyMod =
-    if cfg!(target_os = "macos") { kbmod::ALT } else { kbmod::CTRL };
+    if cfg!(any(target_os = "macos", target_os = "ios")) { kbmod::ALT } else { kbmod::CTRL };
 
 type Input<'input> = input::Input<'input>;
 type InputKey = input::InputKey;
@@ -277,7 +274,7 @@ impl ButtonStyle {
     pub fn accelerator(self, char: char) -> Self {
         Self { accelerator: Some(char), ..self }
     }
-    /// Draw a checkbox prefix: `[🗹 Example Button]`
+    /// Draw a checkbox prefix: `[◼ Example Button]`
     pub fn checked(self, checked: bool) -> Self {
         Self { checked: Some(checked), ..self }
     }
@@ -347,6 +344,8 @@ pub struct Tui {
     /// The number of clicks that have happened in a row.
     /// Gets reset when the mouse was released for a while.
     mouse_click_counter: CoordType,
+    /// The path to the node that is currently being hovered over.
+    mouse_hover_node_path: Vec<u64>,
     /// The path to the node that was clicked on.
     mouse_down_node_path: Vec<u64>,
     /// The position of the first click in a double/triple click series.
@@ -361,6 +360,13 @@ pub struct Tui {
     /// This way we can track if the focus changed, because then we
     /// need to scroll the node into view if it's within a scrollarea.
     focused_node_for_scrolling: u64,
+    /// For each open modal, its node ID and the focus path from before it opened.
+    /// Once the modal is gone, the focus is returned to that path.
+    modal_focus_stack: Vec<(u64, Vec<u64>)>,
+
+    /// The menubar button whose menu is open and can be closed by clicking it again.
+    /// Only set once the press that opened the menu has ended.
+    menubar_toggle_id: u64,
 
     /// A list of cached text buffers used for [`Context::editline()`].
     cached_text_buffers: Vec<CachedTextBuffer>,
@@ -375,7 +381,7 @@ pub struct Tui {
 
 impl Tui {
     /// Creates a new [`Tui`] instance for storing state across frames.
-    pub fn new() -> apperr::Result<Self> {
+    pub fn new() -> io::Result<Self> {
         let arena_prev = Arena::new(128 * MEBI)?;
         let arena_next = Arena::new(128 * MEBI)?;
         // SAFETY: Since `prev_tree` refers to `arena_prev`/`arena_next`, from its POV the lifetime
@@ -399,7 +405,7 @@ impl Tui {
             modal_default_bg: StraightRgba::zero(),
             modal_default_fg: StraightRgba::zero(),
 
-            size: Size { width: 0, height: 0 },
+            size: Size { width: 80, height: 24 },
             mouse_position: Point::MIN,
             mouse_down_position: Point::MIN,
             left_mouse_down_target: 0,
@@ -407,12 +413,15 @@ impl Tui {
             mouse_state: InputMouseState::None,
             mouse_is_drag: false,
             mouse_click_counter: 0,
+            mouse_hover_node_path: Vec::with_capacity(16),
             mouse_down_node_path: Vec::with_capacity(16),
             first_click_position: Point::MIN,
             first_click_target: 0,
 
             focused_node_path: Vec::with_capacity(16),
             focused_node_for_scrolling: ROOT_ID,
+            modal_focus_stack: Vec::new(),
+            menubar_toggle_id: 0,
 
             cached_text_buffers: Vec::with_capacity(16),
 
@@ -420,8 +429,9 @@ impl Tui {
 
             settling_have: 0,
             settling_want: 0,
-            read_timeout: time::Duration::MAX,
+            read_timeout: time::Duration::ZERO,
         };
+        Self::clean_node_path(&mut tui.mouse_hover_node_path);
         Self::clean_node_path(&mut tui.mouse_down_node_path);
         Self::clean_node_path(&mut tui.focused_node_path);
         Ok(tui)
@@ -468,6 +478,11 @@ impl Tui {
         // We don't use the size stored in the framebuffer, because until
         // `render()` is called, the framebuffer will use a stale size.
         self.size
+    }
+
+    /// Set the viewport size.
+    pub fn set_size(&mut self, size: Size) {
+        self.size = size;
     }
 
     /// Returns an indexed color from the framebuffer.
@@ -572,7 +587,7 @@ impl Tui {
             Some(Input::Mouse(mouse)) => {
                 let mut next_state = mouse.state;
                 let next_position = mouse.position;
-                let next_scroll = mouse.scroll;
+                let mut next_scroll = mouse.scroll;
                 let mouse_down = self.mouse_state == InputMouseState::None
                     && next_state != InputMouseState::None;
                 let mouse_up = self.mouse_state != InputMouseState::None
@@ -584,45 +599,51 @@ impl Tui {
 
                 let mut hovered_node = None; // Needed for `mouse_down`
                 let mut focused_node = None; // Needed for `mouse_down` and `is_click`
-                if mouse_down || mouse_up {
-                    // Roots (aka windows) are ordered in Z order, so we iterate
-                    // them in reverse order, from topmost to bottommost.
-                    for root in self.prev_tree.iterate_roots_rev() {
-                        // Find the node that contains the cursor.
-                        Tree::visit_all(root, root, true, |node| {
-                            let n = node.borrow();
-                            if !n.outer_clipped.contains(next_position) {
-                                // Skip the entire sub-tree, because it doesn't contain the cursor.
-                                return VisitControl::SkipChildren;
-                            }
-                            hovered_node = Some(node);
-                            if n.attributes.focusable {
-                                focused_node = Some(node);
-                            }
-                            VisitControl::Continue
-                        });
-
-                        // This root/window contains the cursor.
-                        // We don't care about any lower roots.
-                        if hovered_node.is_some() {
-                            break;
+                // Roots (aka windows) are ordered in Z order, so we iterate
+                // them in reverse order, from topmost to bottommost.
+                for root in self.prev_tree.iterate_roots_rev() {
+                    // Find the node that contains the cursor.
+                    Tree::visit_all(root, root, true, |node| {
+                        let n = node.borrow();
+                        if !n.outer_clipped.contains(next_position) {
+                            // Skip the entire sub-tree, because it doesn't contain the cursor.
+                            return VisitControl::SkipChildren;
                         }
-
-                        // This root is modal and swallows all clicks,
-                        // no matter whether the click was inside it or not.
-                        if matches!(root.borrow().content, NodeContent::Modal(_)) {
-                            break;
+                        hovered_node = Some(node);
+                        if n.attributes.focusable {
+                            focused_node = Some(node);
                         }
+                        VisitControl::Continue
+                    });
+
+                    // This root/window contains the cursor.
+                    // We don't care about any lower roots.
+                    if hovered_node.is_some() {
+                        break;
+                    }
+
+                    // This root is modal and swallows all clicks,
+                    // no matter whether the click was inside it or not.
+                    if matches!(root.borrow().content, NodeContent::Modal(_)) {
+                        break;
                     }
                 }
 
+                Self::build_node_path(hovered_node, &mut self.mouse_hover_node_path);
+
                 if is_scroll {
                     next_state = self.mouse_state;
+                    next_scroll.x *= 7;
+                    next_scroll.y *= 3;
+                    if mouse.modifiers.contains(kbmod::ALT) {
+                        next_scroll.x *= 5;
+                        next_scroll.y *= 5;
+                    }
                 } else if is_drag {
                     self.mouse_is_drag = true;
                 } else if mouse_down {
                     // Transition from no mouse input to some mouse input --> Record the mouse down position.
-                    Self::build_node_path(hovered_node, &mut self.mouse_down_node_path);
+                    self.mouse_down_node_path.replace_range(.., &self.mouse_hover_node_path);
 
                     // On left-mouse-down we change focus.
                     let mut target = 0;
@@ -755,6 +776,16 @@ impl Tui {
             focus_path_pop_min = 1;
         }
 
+        // If a modal was closed while it had the focus, return the focus to where it was before.
+        while let Some((id, path)) =
+            self.modal_focus_stack.pop_if(|(id, _)| self.prev_node_map.get(*id).is_none())
+        {
+            if self.focused_node_path.contains(&id) {
+                self.focused_node_path = path;
+                needs_settling = true;
+            }
+        }
+
         // Remove any unknown nodes from the focus path.
         // It's important that we do this after the tree has been swapped out,
         // so that pop_focusable_node() has access to the newest version of the tree.
@@ -773,7 +804,7 @@ impl Tui {
 
         for root in Tree::iterate_siblings(Some(self.prev_tree.root_first)) {
             let mut root = root.borrow_mut();
-            root.compute_intrinsic_size();
+            root.compute_intrinsic_size(unsafe { mem::transmute(&self.arena_next) });
         }
 
         let viewport = self.size.as_rect();
@@ -845,14 +876,12 @@ impl Tui {
         // If the focus has changed, the new node may need to be re-rendered.
         // Same, every time we encounter a previously unknown node via `get_prev_node`,
         // because that means it likely failed to get crucial information such as the layout size.
-        if cfg!(debug_assertions) && self.settling_have == 15 {
-            breakpoint();
-        }
+        debug_assert!(self.settling_have <= 15);
         self.settling_want = (self.settling_have + 1).min(20);
     }
 
     /// Renders the last frame into the framebuffer and returns the VT output.
-    pub fn render<'a>(&mut self, arena: &'a Arena) -> ArenaString<'a> {
+    pub fn render<'a>(&mut self, arena: &'a Arena) -> BString<'a> {
         self.framebuffer.flip(self.size);
         for child in self.prev_tree.iterate_roots() {
             let mut child = child.borrow_mut();
@@ -869,15 +898,18 @@ impl Tui {
             return;
         }
 
-        let scratch = scratch_arena(None);
-
         if node.attributes.bordered {
             // ┌────┐
             {
-                let mut fill = ArenaString::new_in(&scratch);
-                fill.push('┌');
-                fill.push_repeat('─', (outer_clipped.right - outer_clipped.left - 2) as usize);
-                fill.push('┐');
+                let scratch = scratch_arena(None);
+                let mut fill = BString::empty();
+                fill.push(&*scratch, '┌');
+                fill.push_repeat(
+                    &*scratch,
+                    '─',
+                    (outer_clipped.right - outer_clipped.left - 2) as usize,
+                );
+                fill.push(&*scratch, '┐');
                 self.framebuffer.replace_text(
                     outer_clipped.top,
                     outer_clipped.left,
@@ -888,10 +920,15 @@ impl Tui {
 
             // │    │
             {
-                let mut fill = ArenaString::new_in(&scratch);
-                fill.push('│');
-                fill.push_repeat(' ', (outer_clipped.right - outer_clipped.left - 2) as usize);
-                fill.push('│');
+                let scratch = scratch_arena(None);
+                let mut fill = BString::empty();
+                fill.push(&*scratch, '│');
+                fill.push_repeat(
+                    &*scratch,
+                    ' ',
+                    (outer_clipped.right - outer_clipped.left - 2) as usize,
+                );
+                fill.push(&*scratch, '│');
 
                 for y in outer_clipped.top + 1..outer_clipped.bottom - 1 {
                     self.framebuffer.replace_text(
@@ -905,10 +942,15 @@ impl Tui {
 
             // └────┘
             {
-                let mut fill = ArenaString::new_in(&scratch);
-                fill.push('└');
-                fill.push_repeat('─', (outer_clipped.right - outer_clipped.left - 2) as usize);
-                fill.push('┘');
+                let scratch = scratch_arena(None);
+                let mut fill = BString::empty();
+                fill.push(&*scratch, '└');
+                fill.push_repeat(
+                    &*scratch,
+                    '─',
+                    (outer_clipped.right - outer_clipped.left - 2) as usize,
+                );
+                fill.push(&*scratch, '┘');
                 self.framebuffer.replace_text(
                     outer_clipped.bottom - 1,
                     outer_clipped.left,
@@ -920,8 +962,13 @@ impl Tui {
 
         if node.attributes.float.is_some() {
             if !node.attributes.bordered {
-                let mut fill = ArenaString::new_in(&scratch);
-                fill.push_repeat(' ', (outer_clipped.right - outer_clipped.left) as usize);
+                let scratch = scratch_arena(None);
+                let mut fill = BString::empty();
+                fill.push_repeat(
+                    &*scratch,
+                    ' ',
+                    (outer_clipped.right - outer_clipped.left) as usize,
+                );
 
                 for y in outer_clipped.top..outer_clipped.bottom {
                     self.framebuffer.replace_text(
@@ -958,15 +1005,13 @@ impl Tui {
         }
 
         match &mut node.content {
-            NodeContent::Modal(title) => {
-                if !title.is_empty() {
-                    self.framebuffer.replace_text(
-                        node.outer.top,
-                        node.outer.left + 2,
-                        node.outer.right - 1,
-                        title,
-                    );
-                }
+            NodeContent::Modal(title) if !title.is_empty() => {
+                self.framebuffer.replace_text(
+                    node.outer.top,
+                    node.outer.left + 2,
+                    node.outer.right - 1,
+                    title,
+                );
             }
             NodeContent::Text(content) => self.render_styled_text(
                 inner,
@@ -1079,11 +1124,11 @@ impl Tui {
 
             let scratch = scratch_arena(None);
 
-            let mut modified = ArenaString::new_in(&scratch);
-            modified.reserve(text.len() + 3);
-            modified.push_str(&text[..skipped.start]);
-            modified.push('…');
-            modified.push_str(&text[skipped.end..]);
+            let mut modified = BString::empty();
+            modified.reserve(&*scratch, text.len() + 3);
+            modified.push_str(&*scratch, &text[..skipped.start]);
+            modified.push(&*scratch, '…');
+            modified.push_str(&*scratch, &text[skipped.end..]);
 
             self.framebuffer.replace_text(target.top, target.left, target.right, &modified);
         }
@@ -1129,89 +1174,104 @@ impl Tui {
     }
 
     /// Outputs a debug string of the layout and focus tree.
-    pub fn debug_layout<'a>(&mut self, arena: &'a Arena) -> ArenaString<'a> {
-        let mut result = ArenaString::new_in(arena);
-        result.push_str("general:\r\n- focus_path:\r\n");
+    pub fn debug_layout<'a>(&mut self, arena: &'a Arena) -> BString<'a> {
+        let mut result = BString::empty();
+        result.push_str(arena, "general:\r\n- focus_path:\r\n");
 
         for &id in &self.focused_node_path {
-            _ = write!(result, "  - {id:016x}\r\n");
+            arena_write_fmt!(arena, result, "  - {id:016x}\r\n");
         }
 
-        result.push_str("\r\ntree:\r\n");
+        result.push_str(arena, "\r\ntree:\r\n");
 
         for root in self.prev_tree.iterate_roots() {
             Tree::visit_all(root, root, true, |node| {
                 let node = node.borrow();
                 let depth = node.depth;
-                result.push_repeat(' ', depth * 2);
-                _ = write!(result, "- id: {:016x}\r\n", node.id);
+                result.push_repeat(arena, ' ', depth * 2);
+                arena_write_fmt!(arena, result, "- id: {:016x}\r\n", node.id);
 
-                result.push_repeat(' ', depth * 2);
-                _ = write!(result, "  classname:    {}\r\n", node.classname);
+                result.push_repeat(arena, ' ', depth * 2);
+                arena_write_fmt!(arena, result, "  classname:    {}\r\n", node.classname);
 
                 if depth == 0
                     && let Some(parent) = node.parent
                 {
                     let parent = parent.borrow();
-                    result.push_repeat(' ', depth * 2);
-                    _ = write!(result, "  parent:       {:016x}\r\n", parent.id);
+                    result.push_repeat(arena, ' ', depth * 2);
+                    arena_write_fmt!(arena, result, "  parent:       {:016x}\r\n", parent.id);
                 }
 
-                result.push_repeat(' ', depth * 2);
-                _ = write!(
+                result.push_repeat(arena, ' ', depth * 2);
+                arena_write_fmt!(
+                    arena,
                     result,
                     "  intrinsic:    {{{}, {}}}\r\n",
-                    node.intrinsic_size.width, node.intrinsic_size.height
+                    node.intrinsic_size.width,
+                    node.intrinsic_size.height
                 );
 
-                result.push_repeat(' ', depth * 2);
-                _ = write!(
+                result.push_repeat(arena, ' ', depth * 2);
+                arena_write_fmt!(
+                    arena,
                     result,
                     "  outer:        {{{}, {}, {}, {}}}\r\n",
-                    node.outer.left, node.outer.top, node.outer.right, node.outer.bottom
+                    node.outer.left,
+                    node.outer.top,
+                    node.outer.right,
+                    node.outer.bottom
                 );
 
-                result.push_repeat(' ', depth * 2);
-                _ = write!(
+                result.push_repeat(arena, ' ', depth * 2);
+                arena_write_fmt!(
+                    arena,
                     result,
                     "  inner:        {{{}, {}, {}, {}}}\r\n",
-                    node.inner.left, node.inner.top, node.inner.right, node.inner.bottom
+                    node.inner.left,
+                    node.inner.top,
+                    node.inner.right,
+                    node.inner.bottom
                 );
 
                 if node.attributes.bordered {
-                    result.push_repeat(' ', depth * 2);
-                    result.push_str("  bordered:     true\r\n");
+                    result.push_repeat(arena, ' ', depth * 2);
+                    result.push_str(arena, "  bordered:     true\r\n");
                 }
 
-                if node.attributes.bg.to_ne() != 0 {
-                    result.push_repeat(' ', depth * 2);
-                    _ = write!(result, "  bg:           {:?}\r\n", node.attributes.bg);
+                if node.attributes.bg.to_rgba() != 0 {
+                    result.push_repeat(arena, ' ', depth * 2);
+                    arena_write_fmt!(arena, result, "  bg:           {:?}\r\n", node.attributes.bg);
                 }
 
-                if node.attributes.fg.to_ne() != 0 {
-                    result.push_repeat(' ', depth * 2);
-                    _ = write!(result, "  fg:           {:?}\r\n", node.attributes.fg);
+                if node.attributes.fg.to_rgba() != 0 {
+                    result.push_repeat(arena, ' ', depth * 2);
+                    arena_write_fmt!(arena, result, "  fg:           {:?}\r\n", node.attributes.fg);
                 }
 
                 if self.is_node_focused(node.id) {
-                    result.push_repeat(' ', depth * 2);
-                    result.push_str("  focused:      true\r\n");
+                    result.push_repeat(arena, ' ', depth * 2);
+                    result.push_str(arena, "  focused:      true\r\n");
                 }
 
                 match &node.content {
                     NodeContent::Text(content) => {
-                        result.push_repeat(' ', depth * 2);
-                        _ = write!(result, "  text:         \"{}\"\r\n", &content.text);
+                        result.push_repeat(arena, ' ', depth * 2);
+                        arena_write_fmt!(
+                            arena,
+                            result,
+                            "  text:         \"{}\"\r\n",
+                            &content.text
+                        );
                     }
                     NodeContent::Textarea(content) => {
                         let tb = content.buffer.borrow();
                         let tb = &*tb;
-                        result.push_repeat(' ', depth * 2);
-                        _ = write!(result, "  textarea:     {tb:p}\r\n");
+                        result.push_repeat(arena, ' ', depth * 2);
+                        arena_write_fmt!(arena, result, "  textarea:     {tb:p}\r\n");
                     }
                     NodeContent::Scrollarea(..) => {
-                        result.push_repeat(' ', depth * 2);
-                        result.push_str("  scrollable:   true\r\n");
+                        result.push_repeat(arena, ' ', depth * 2);
+                        result.push_str(arena, "  scrollable:   true\r\n");
                     }
                     _ => {}
                 }
@@ -1221,6 +1281,14 @@ impl Tui {
         }
 
         result
+    }
+
+    fn was_mouse_hover_on_node(&self, id: u64) -> bool {
+        self.mouse_hover_node_path.last() == Some(&id)
+    }
+
+    fn was_mouse_hover_on_subtree(&self, node: &Node) -> bool {
+        self.mouse_hover_node_path.get(node.depth) == Some(&node.id)
     }
 
     fn was_mouse_down_on_node(&self, id: u64) -> bool {
@@ -1447,6 +1515,11 @@ impl<'a> Context<'a, '_> {
         // At this point, it's more like "focus_well?" instead of "focus_well!".
         let focus_well = self.tree.last_node;
 
+        // Only blocks containing the focus participate in focus traversal.
+        if !self.tui.is_subtree_focused(&focus_well.borrow()) {
+            return;
+        }
+
         // Remember the focused node, if any, because once the code below runs,
         // we need it for the `Tree::visit_all` call.
         if self.is_focused() {
@@ -1459,14 +1532,9 @@ impl<'a> Context<'a, '_> {
             return;
         };
 
-        // Filter down to nodes that are focus wells and contain the focus. They're
-        // basically the "tab container". We test for the node depth to ensure that
-        // we don't accidentally pick a focus well next to or inside the focused node.
-        {
-            let n = focus_well.borrow();
-            if !n.attributes.focus_well || n.depth > focused.borrow().depth {
-                return;
-            }
+        // Focus wells are the containers within which Tab traversal wraps.
+        if !focus_well.borrow().attributes.focus_well {
+            return;
         }
 
         // Filter down to Tab/Shift+Tab inputs.
@@ -1742,11 +1810,16 @@ impl<'a> Context<'a, '_> {
         self.attr_background_rgba(self.tui.modal_default_bg);
         self.attr_foreground_rgba(self.tui.modal_default_fg);
         self.attr_focus_well();
+
+        let id = self.tree.last_node.borrow().id;
+        if self.tui.prev_node_map.get(id).is_none() {
+            self.tui.modal_focus_stack.push((id, self.tui.focused_node_path.clone()));
+        }
         self.focus_on_first_present();
 
         let mut last_node = self.tree.last_node.borrow_mut();
         let title = if title.is_empty() {
-            ArenaString::new_in(self.arena())
+            BString::empty()
         } else {
             arena_format!(self.arena(), " {} ", title)
         };
@@ -1778,7 +1851,7 @@ impl<'a> Context<'a, '_> {
 
         let mut last_node = self.tree.last_node.borrow_mut();
         last_node.content = NodeContent::Table(TableContent {
-            columns: Vec::new_in(self.arena()),
+            columns: BVec::empty(),
             cell_gap: Default::default(),
         });
     }
@@ -1789,7 +1862,7 @@ impl<'a> Context<'a, '_> {
         let mut last_node = self.tree.last_node.borrow_mut();
         if let NodeContent::Table(spec) = &mut last_node.content {
             spec.columns.clear();
-            spec.columns.extend_from_slice(columns);
+            spec.columns.extend_from_slice(self.arena(), columns);
         } else {
             debug_assert!(false);
         }
@@ -1936,8 +2009,8 @@ impl<'a> Context<'a, '_> {
     pub fn styled_label_begin(&mut self, classname: &'static str) {
         self.block_begin(classname);
         self.tree.last_node.borrow_mut().content = NodeContent::Text(TextContent {
-            text: ArenaString::new_in(self.arena()),
-            chunks: Vec::with_capacity_in(4, self.arena()),
+            text: BString::empty(),
+            chunks: BVec::empty(),
             overflow: Overflow::Clip,
         });
     }
@@ -1951,11 +2024,10 @@ impl<'a> Context<'a, '_> {
 
         let last = content.chunks.last().unwrap_or(&INVALID_STYLED_TEXT_CHUNK);
         if last.offset != content.text.len() && last.fg != fg {
-            content.chunks.push(StyledTextChunk {
-                offset: content.text.len(),
-                fg,
-                attr: last.attr,
-            });
+            content.chunks.push(
+                self.arena(),
+                StyledTextChunk { offset: content.text.len(), fg, attr: last.attr },
+            );
         }
     }
 
@@ -1968,7 +2040,10 @@ impl<'a> Context<'a, '_> {
 
         let last = content.chunks.last().unwrap_or(&INVALID_STYLED_TEXT_CHUNK);
         if last.offset != content.text.len() && last.attr != attr {
-            content.chunks.push(StyledTextChunk { offset: content.text.len(), fg: last.fg, attr });
+            content.chunks.push(
+                self.arena(),
+                StyledTextChunk { offset: content.text.len(), fg: last.fg, attr },
+            );
         }
     }
 
@@ -1979,7 +2054,7 @@ impl<'a> Context<'a, '_> {
             unreachable!();
         };
 
-        content.text.push_str(text);
+        content.text.push_str(self.arena(), text);
     }
 
     /// Ends the current label block.
@@ -2029,7 +2104,7 @@ impl<'a> Context<'a, '_> {
         if self.is_focused() {
             self.attr_reverse();
         }
-        self.styled_label_add_text(if *checked { "[🗹 " } else { "[☐ " });
+        self.styled_label_add_text(if *checked { "[◼ " } else { "[◻ " });
         self.styled_label_add_text(text);
         self.styled_label_add_text("]");
         self.styled_label_end();
@@ -2204,7 +2279,7 @@ impl<'a> Context<'a, '_> {
 
         // Scrolling works even if the node isn't focused.
         if self.input_scroll_delta != Point::default()
-            && node_prev.inner_clipped.contains(self.tui.mouse_position)
+            && self.tui.was_mouse_hover_on_node(node_prev.id)
         {
             tc.scroll_offset.x += self.input_scroll_delta.x;
             tc.scroll_offset.y += self.input_scroll_delta.y;
@@ -2215,11 +2290,19 @@ impl<'a> Context<'a, '_> {
         {
             let mouse = self.tui.mouse_position;
             let inner = node_prev.inner;
-            let text_rect = Rect {
-                left: inner.left + tb.margin_width(),
+            let select_rect = Rect {
+                left: inner.left,
                 top: inner.top,
+                // Multi-line areas have a 1-column scrollbar on the right.
                 right: inner.right - !single_line as CoordType,
                 bottom: inner.bottom,
+            };
+            let text_rect = Rect {
+                // The text area has a left margin for line numbers.
+                left: select_rect.left + tb.margin_width(),
+                top: select_rect.top,
+                right: select_rect.right,
+                bottom: select_rect.bottom,
             };
             let track_rect = Rect {
                 left: text_rect.right,
@@ -2232,7 +2315,7 @@ impl<'a> Context<'a, '_> {
                 y: mouse.y - inner.top + tc.scroll_offset.y,
             };
 
-            if text_rect.contains(self.tui.mouse_down_position) {
+            if select_rect.contains(self.tui.mouse_down_position) {
                 if self.tui.mouse_is_drag {
                     tb.selection_update_visual(pos);
                     tc.preferred_column = tb.cursor_visual_pos().x;
@@ -2241,14 +2324,19 @@ impl<'a> Context<'a, '_> {
 
                     // If the editor is only 1 line tall we can't possibly scroll up or down.
                     if height >= 2 {
-                        fn calc(min: CoordType, max: CoordType, mouse: CoordType) -> CoordType {
+                        fn calc(
+                            min: CoordType,
+                            max: CoordType,
+                            down: CoordType,
+                            mouse: CoordType,
+                        ) -> CoordType {
                             // Otherwise, the scroll zone is up to 3 lines at the top/bottom.
                             let zone_height = ((max - min) / 2).min(3);
 
                             // The .y positions where the scroll zones begin:
                             // Mouse coordinates above top and below bottom respectively.
-                            let scroll_min = min + zone_height;
-                            let scroll_max = max - zone_height - 1;
+                            let scroll_min = down.min(min + zone_height);
+                            let scroll_max = down.max(max - zone_height - 1);
 
                             // Calculate the delta for scrolling up or down.
                             let delta_min = (mouse - scroll_min).clamp(-zone_height, 0);
@@ -2258,12 +2346,13 @@ impl<'a> Context<'a, '_> {
                             let idx = 3 + delta_min + delta_max;
 
                             const SPEEDS: [CoordType; 7] = [-9, -3, -1, 0, 1, 3, 9];
-                            let idx = idx.clamp(0, SPEEDS.len() as CoordType) as usize;
+                            let idx = idx.clamp(0, SPEEDS.len() as CoordType - 1) as usize;
                             SPEEDS[idx]
                         }
 
-                        let delta_x = calc(text_rect.left, text_rect.right, mouse.x);
-                        let delta_y = calc(text_rect.top, text_rect.bottom, mouse.y);
+                        let down = self.tui.mouse_down_position;
+                        let delta_x = calc(text_rect.left, text_rect.right, down.x, mouse.x);
+                        let delta_y = calc(text_rect.top, text_rect.bottom, down.y, mouse.y);
 
                         tc.scroll_offset.x += delta_x;
                         tc.scroll_offset.y += delta_y;
@@ -2271,6 +2360,17 @@ impl<'a> Context<'a, '_> {
                         if delta_x != 0 || delta_y != 0 {
                             self.tui.read_timeout = time::Duration::from_millis(25);
                         }
+                    }
+                } else if !text_rect.contains(self.tui.mouse_down_position) {
+                    if self.tui.mouse_state == InputMouseState::Left {
+                        let y = if tb.is_word_wrap_enabled() {
+                            tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
+                            tb.cursor_logical_pos().y
+                        } else {
+                            pos.y
+                        };
+                        tb.cursor_move_to_logical(Point { x: 0, y });
+                        tb.selection_update_logical(Point { x: 0, y: y + 1 });
                     }
                 } else {
                     match self.input_mouse_click {
@@ -2340,7 +2440,11 @@ impl<'a> Context<'a, '_> {
                     } else {
                         CursorMovement::Grapheme
                     };
-                    tb.delete(granularity, -1);
+                    if single_line {
+                        tb.delete(granularity, -1);
+                    } else {
+                        tb.backspace_with_auto_unindent(granularity);
+                    }
                 }
                 vk::TAB => {
                     if single_line {
@@ -2638,7 +2742,7 @@ impl<'a> Context<'a, '_> {
                     }
                 }
                 vk::INSERT => match modifiers {
-                    kbmod::SHIFT => tb.paste(self.clipboard_ref()),
+                    kbmod::SHIFT => tb.paste(self.clipboard_ref(), single_line),
                     kbmod::CTRL => tb.copy(self.clipboard_mut()),
                     _ => tb.set_overtype(!tb.is_overtype()),
                 },
@@ -2652,7 +2756,7 @@ impl<'a> Context<'a, '_> {
                     _ => return false,
                 },
                 vk::B => match modifiers {
-                    kbmod::ALT if cfg!(target_os = "macos") => {
+                    kbmod::ALT if cfg!(any(target_os = "macos", target_os = "ios")) => {
                         // On macOS, terminals commonly emit the Emacs style
                         // Alt+B (ESC b) sequence for Alt+Left.
                         tb.cursor_move_delta(CursorMovement::Word, -1);
@@ -2660,7 +2764,7 @@ impl<'a> Context<'a, '_> {
                     _ => return false,
                 },
                 vk::F => match modifiers {
-                    kbmod::ALT if cfg!(target_os = "macos") => {
+                    kbmod::ALT if cfg!(any(target_os = "macos", target_os = "ios")) => {
                         // On macOS, terminals commonly emit the Emacs style
                         // Alt+F (ESC f) sequence for Alt+Right.
                         tb.cursor_move_delta(CursorMovement::Word, 1);
@@ -2684,7 +2788,7 @@ impl<'a> Context<'a, '_> {
                     _ => return false,
                 },
                 vk::V => match modifiers {
-                    kbmod::CTRL => tb.paste(self.clipboard_ref()),
+                    kbmod::CTRL => tb.paste(self.clipboard_ref(), single_line),
                     _ => return false,
                 },
                 vk::Y => match modifiers {
@@ -2825,46 +2929,43 @@ impl<'a> Context<'a, '_> {
             let container_rect = prev_container.inner;
 
             if self.input_scroll_delta != Point::default()
-                && container_rect.contains(self.tui.mouse_position)
+                && self.tui.was_mouse_hover_on_subtree(&prev_container)
             {
                 sc.scroll_offset.x += self.input_scroll_delta.x;
                 sc.scroll_offset.y += self.input_scroll_delta.y;
                 self.set_input_consumed();
             } else if self.tui.mouse_state != InputMouseState::None {
                 match self.tui.mouse_state {
-                    InputMouseState::Left => {
-                        if self.tui.mouse_is_drag {
-                            // We don't need to look up the previous track node,
-                            // since it has a fixed size based on the container size.
-                            let track_rect = Rect {
-                                left: container_rect.right,
-                                top: container_rect.top,
-                                right: container_rect.right + 1,
-                                bottom: container_rect.bottom,
-                            };
-                            if track_rect.contains(self.tui.mouse_down_position) {
-                                if sc.scroll_offset_y_drag_start == CoordType::MIN {
-                                    sc.scroll_offset_y_drag_start = sc.scroll_offset.y;
-                                }
-
-                                let content = prev_container.children.first.unwrap().borrow();
-                                let content_rect = content.inner;
-                                let content_height = content_rect.height();
-                                let track_height = track_rect.height();
-                                let scrollable_height = content_height - track_height;
-
-                                if scrollable_height > 0 {
-                                    let trackable = track_height - sc.thumb_height;
-                                    let delta_y =
-                                        self.tui.mouse_position.y - self.tui.mouse_down_position.y;
-                                    sc.scroll_offset.y = sc.scroll_offset_y_drag_start
-                                        + (delta_y as i64 * scrollable_height as i64
-                                            / trackable as i64)
-                                            as CoordType;
-                                }
-
-                                self.set_input_consumed();
+                    InputMouseState::Left if self.tui.mouse_is_drag => {
+                        // We don't need to look up the previous track node,
+                        // since it has a fixed size based on the container size.
+                        let track_rect = Rect {
+                            left: container_rect.right,
+                            top: container_rect.top,
+                            right: container_rect.right + 1,
+                            bottom: container_rect.bottom,
+                        };
+                        if track_rect.contains(self.tui.mouse_down_position) {
+                            if sc.scroll_offset_y_drag_start == CoordType::MIN {
+                                sc.scroll_offset_y_drag_start = sc.scroll_offset.y;
                             }
+
+                            let content = prev_container.children.first.unwrap().borrow();
+                            let content_rect = content.inner;
+                            let content_height = content_rect.height();
+                            let track_height = track_rect.height();
+                            let scrollable_height = content_height - track_height;
+
+                            if scrollable_height > 0 {
+                                let trackable = track_height - sc.thumb_height;
+                                let delta_y =
+                                    self.tui.mouse_position.y - self.tui.mouse_down_position.y;
+                                sc.scroll_offset.y = sc.scroll_offset_y_drag_start
+                                    + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
+                                        as CoordType;
+                            }
+
+                            self.set_input_consumed();
                         }
                     }
                     InputMouseState::Release => {
@@ -3120,7 +3221,8 @@ impl<'a> Context<'a, '_> {
     ///
     /// Returns true if the menu is open. Continue appending items to it in that case.
     pub fn menubar_menu_begin(&mut self, text: &str, accelerator: char) -> bool {
-        let accelerator = if cfg!(target_os = "macos") { '\0' } else { accelerator };
+        let accelerator =
+            if cfg!(any(target_os = "macos", target_os = "ios")) { '\0' } else { accelerator };
         let mixin = self.tree.current_node.borrow().child_count as u64;
         self.next_block_id_mixin(mixin);
 
@@ -3137,7 +3239,21 @@ impl<'a> Context<'a, '_> {
             && !contains_focus
             && self.consume_shortcut(kbmod::ALT | InputKey::new(accelerator as u32));
 
+        let button_id = self.tree.last_node.borrow().id;
+
+        if self.button_activated() && self.tui.menubar_toggle_id == button_id {
+            self.tui.menubar_toggle_id = 0;
+            self.toss_focus_up();
+            return false;
+        }
+
         if contains_focus || keyboard_focus {
+            // Arming this only while no button is held keeps the press
+            // that opened the menu from closing it again right away.
+            if self.tui.mouse_state != InputMouseState::Left {
+                self.tui.menubar_toggle_id = button_id;
+            }
+
             self.attr_background_rgba(self.tui.floater_default_bg);
             self.attr_foreground_rgba(self.tui.floater_default_fg);
 
@@ -3250,6 +3366,10 @@ impl<'a> Context<'a, '_> {
     /// Ends the current menubar.
     pub fn menubar_end(&mut self) {
         self.table_end();
+
+        if !self.contains_focus() {
+            self.tui.menubar_toggle_id = 0;
+        }
     }
 
     /// Renders a button label with an optional accelerator character
@@ -3261,7 +3381,7 @@ impl<'a> Context<'a, '_> {
             self.styled_label_add_text("[");
         }
         if let Some(checked) = style.checked {
-            self.styled_label_add_text(if checked { "🗹 " } else { "  " });
+            self.styled_label_add_text(if checked { "◼ " } else { "  " });
         }
         // Label text
         match style.accelerator {
@@ -3315,20 +3435,20 @@ impl<'a> Context<'a, '_> {
     fn menubar_shortcut(&mut self, shortcut: InputKey) {
         let shortcut_letter = shortcut.value() as u8 as char;
         if shortcut_letter.is_ascii_uppercase() {
-            let mut shortcut_text = ArenaString::new_in(self.arena());
+            let mut shortcut_text = BString::empty();
             if shortcut.modifiers_contains(kbmod::CTRL) {
-                shortcut_text.push_str(self.tui.modifier_translations.ctrl);
-                shortcut_text.push('+');
+                shortcut_text.push_str(self.arena(), self.tui.modifier_translations.ctrl);
+                shortcut_text.push(self.arena(), '+');
             }
             if shortcut.modifiers_contains(kbmod::ALT) {
-                shortcut_text.push_str(self.tui.modifier_translations.alt);
-                shortcut_text.push('+');
+                shortcut_text.push_str(self.arena(), self.tui.modifier_translations.alt);
+                shortcut_text.push(self.arena(), '+');
             }
             if shortcut.modifiers_contains(kbmod::SHIFT) {
-                shortcut_text.push_str(self.tui.modifier_translations.shift);
-                shortcut_text.push('+');
+                shortcut_text.push_str(self.arena(), self.tui.modifier_translations.shift);
+                shortcut_text.push(self.arena(), '+');
             }
-            shortcut_text.push(shortcut_letter);
+            shortcut_text.push(self.arena(), shortcut_letter);
 
             self.label("shortcut", &shortcut_text);
         } else {
@@ -3576,7 +3696,7 @@ impl<'a> NodeMap<'a> {
         let shift = 64 - width;
         let mask = (slots - 1) as u64;
 
-        let slots = arena.alloc_uninit_slice(slots).write_filled(None);
+        let slots = arena.alloc_slice(slots, None);
         let mut node = tree.root_first;
 
         loop {
@@ -3649,7 +3769,7 @@ struct ListContent<'a> {
 
 /// NOTE: Must not contain items that require drop().
 struct TableContent<'a> {
-    columns: Vec<CoordType, &'a Arena>,
+    columns: BVec<'a, CoordType>,
     cell_gap: Size,
 }
 
@@ -3665,8 +3785,8 @@ const INVALID_STYLED_TEXT_CHUNK: StyledTextChunk =
 
 /// NOTE: Must not contain items that require drop().
 struct TextContent<'a> {
-    text: ArenaString<'a>,
-    chunks: Vec<StyledTextChunk, &'a Arena>,
+    text: BString<'a>,
+    chunks: BVec<'a, StyledTextChunk>,
     overflow: Overflow,
 }
 
@@ -3699,7 +3819,7 @@ enum NodeContent<'a> {
     #[default]
     None,
     List(ListContent<'a>),
-    Modal(ArenaString<'a>), // title
+    Modal(BString<'a>), // title
     Table(TableContent<'a>),
     Text(TextContent<'a>),
     Textarea(TextareaContent<'a>),
@@ -3776,7 +3896,7 @@ struct Node<'a> {
     inner_clipped: Rect, // in screen-space, calculated during layout, restricted to the viewport
 }
 
-impl Node<'_> {
+impl<'a> Node<'a> {
     /// Given an outer rectangle (including padding and borders) of this node,
     /// this returns the inner rectangle (excluding padding and borders).
     fn outer_to_inner(&self, mut outer: Rect) -> Rect {
@@ -3813,7 +3933,7 @@ impl Node<'_> {
     }
 
     /// Computes the intrinsic size of this node and its children.
-    fn compute_intrinsic_size(&mut self) {
+    fn compute_intrinsic_size(&mut self, arena: &'a Arena) {
         match &mut self.content {
             NodeContent::Table(spec) => {
                 // Calculate each row's height and the maximum width of each of its columns.
@@ -3823,7 +3943,7 @@ impl Node<'_> {
 
                     for (column, cell) in Tree::iterate_siblings(row.children.first).enumerate() {
                         let mut cell = cell.borrow_mut();
-                        cell.compute_intrinsic_size();
+                        cell.compute_intrinsic_size(arena);
 
                         let size = cell.intrinsic_to_outer();
 
@@ -3837,7 +3957,7 @@ impl Node<'_> {
                         // last column (flexible 1/1) must be 3 times as wide as the 2nd one (1/3rd).
                         // It's not a big deal yet, because such functionality isn't needed just yet.
                         if column >= spec.columns.len() {
-                            spec.columns.push(0);
+                            spec.columns.push(arena, 0);
                         }
                         spec.columns[column] = spec.columns[column].max(size.width);
 
@@ -3883,7 +4003,7 @@ impl Node<'_> {
 
                 for child in Tree::iterate_siblings(self.children.first) {
                     let mut child = child.borrow_mut();
-                    child.compute_intrinsic_size();
+                    child.compute_intrinsic_size(arena);
 
                     let size = child.intrinsic_to_outer();
                     max_width = max_width.max(size.width);

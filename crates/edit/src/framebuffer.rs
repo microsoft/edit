@@ -4,17 +4,17 @@
 //! A shoddy framebuffer for terminal applications.
 
 use std::cell::Cell;
-use std::fmt::Write;
 use std::ops::{BitOr, BitXor};
 use std::ptr;
 use std::slice::ChunksExact;
 
-use stdext::arena::{Arena, ArenaString};
-
+use crate::arena::{Arena, arena_write_fmt, scratch_arena};
+use crate::collections::BString;
 use crate::helpers::{CoordType, Point, Rect, Size};
+use crate::maybe_owned::MaybeOwned;
 use crate::oklab::StraightRgba;
-use crate::simd::{MemsetSafe, memset};
-use crate::unicode::MeasurementConfig;
+use crate::simd::memset;
+use crate::unicode::{MeasurementConfig, SanitizedControlChars, sanitize_control_chars};
 
 // Same constants as used in the PCG family of RNGs.
 #[cfg(target_pointer_width = "32")]
@@ -65,25 +65,25 @@ pub const INDEXED_COLORS_COUNT: usize = 18;
 
 /// Fallback theme. Matches Windows Terminal's Ottosson theme.
 pub const DEFAULT_THEME: [StraightRgba; INDEXED_COLORS_COUNT] = [
-    StraightRgba::from_be(0x000000ff), // Black
-    StraightRgba::from_be(0xbe2c21ff), // Red
-    StraightRgba::from_be(0x3fae3aff), // Green
-    StraightRgba::from_be(0xbe9a4aff), // Yellow
-    StraightRgba::from_be(0x204dbeff), // Blue
-    StraightRgba::from_be(0xbb54beff), // Magenta
-    StraightRgba::from_be(0x00a7b2ff), // Cyan
-    StraightRgba::from_be(0xbebebeff), // White
-    StraightRgba::from_be(0x808080ff), // BrightBlack
-    StraightRgba::from_be(0xff3e30ff), // BrightRed
-    StraightRgba::from_be(0x58ea51ff), // BrightGreen
-    StraightRgba::from_be(0xffc944ff), // BrightYellow
-    StraightRgba::from_be(0x2f6affff), // BrightBlue
-    StraightRgba::from_be(0xfc74ffff), // BrightMagenta
-    StraightRgba::from_be(0x00e1f0ff), // BrightCyan
-    StraightRgba::from_be(0xffffffff), // BrightWhite
+    StraightRgba::from_rgba(0x000000ff), // Black
+    StraightRgba::from_rgba(0xbe2c21ff), // Red
+    StraightRgba::from_rgba(0x3fae3aff), // Green
+    StraightRgba::from_rgba(0xbe9a4aff), // Yellow
+    StraightRgba::from_rgba(0x204dbeff), // Blue
+    StraightRgba::from_rgba(0xbb54beff), // Magenta
+    StraightRgba::from_rgba(0x00a7b2ff), // Cyan
+    StraightRgba::from_rgba(0xbebebeff), // White
+    StraightRgba::from_rgba(0x808080ff), // BrightBlack
+    StraightRgba::from_rgba(0xff3e30ff), // BrightRed
+    StraightRgba::from_rgba(0x58ea51ff), // BrightGreen
+    StraightRgba::from_rgba(0xffc944ff), // BrightYellow
+    StraightRgba::from_rgba(0x2f6affff), // BrightBlue
+    StraightRgba::from_rgba(0xfc74ffff), // BrightMagenta
+    StraightRgba::from_rgba(0x00e1f0ff), // BrightCyan
+    StraightRgba::from_rgba(0xffffffff), // BrightWhite
     // --------
-    StraightRgba::from_be(0x000000ff), // Background
-    StraightRgba::from_be(0xbebebeff), // Foreground
+    StraightRgba::from_rgba(0x000000ff), // Background
+    StraightRgba::from_rgba(0xbebebeff), // Foreground
 ];
 
 /// A shoddy framebuffer for terminal applications.
@@ -107,6 +107,8 @@ pub struct Framebuffer {
     /// of the palette as [dark, light], unless the palette is recognized
     /// as a light them, in which case it swaps them.
     auto_colors: [StraightRgba; 2],
+    /// Above this lightness value, we consider a color to be "light".
+    auto_color_threshold: f32,
     /// A cache table for previously contrasted colors.
     /// See: <https://fgiesen.wordpress.com/2019/02/11/cache-tables/>
     contrast_colors: [Cell<(StraightRgba, StraightRgba)>; CACHE_TABLE_SIZE],
@@ -125,6 +127,7 @@ impl Framebuffer {
                 DEFAULT_THEME[IndexedColor::Black as usize],
                 DEFAULT_THEME[IndexedColor::BrightWhite as usize],
             ],
+            auto_color_threshold: 0.5,
             contrast_colors: [const { Cell::new((StraightRgba::zero(), StraightRgba::zero())) };
                 CACHE_TABLE_SIZE],
             background_fill: DEFAULT_THEME[IndexedColor::Background as usize],
@@ -145,13 +148,27 @@ impl Framebuffer {
             self.indexed_colors[IndexedColor::Black as usize],
             self.indexed_colors[IndexedColor::BrightWhite as usize],
         ];
-        if !Self::is_dark(self.auto_colors[0]) {
+
+        // It's not guaranteed that Black is actually dark and BrightWhite light (vice versa for a light theme).
+        // Such is the case with macOS 26's "Clear Dark" theme (and probably a lot other themes).
+        // Its black is #35424C (l=0.3716; oof!) and bright white is #E5EFF5 (l=0.9464).
+        // If we have a color such as #43698A (l=0.5065), which is l>0.5 ("light") and need a contrasting color,
+        // we need that to be #E5EFF5, even though that's also l>0.5. With a midpoint of 0.659, we get that right.
+        let lightness = self.auto_colors.map(|c| c.as_oklab().lightness());
+        self.auto_color_threshold = (lightness[0] + lightness[1]) * 0.5;
+
+        // Ensure [0] is dark and [1] is light.
+        if lightness[0] > lightness[1] {
             self.auto_colors.swap(0, 1);
         }
     }
 
     /// Begins a new frame with the given `size`.
     pub fn flip(&mut self, size: Size) {
+        if size.is_empty() {
+            return;
+        }
+
         if size != self.buffers[0].bg_bitmap.size {
             for buffer in &mut self.buffers {
                 buffer.text = LineBuffer::new(size);
@@ -162,7 +179,7 @@ impl Framebuffer {
 
             let front = &mut self.buffers[self.frame_counter & 1];
             // Trigger a full redraw. (Yes, it's a hack.)
-            front.fg_bitmap.fill(StraightRgba::from_le(1));
+            front.fg_bitmap.fill(StraightRgba::from_rgba(0x01000000));
             // Trigger a cursor update as well, just to be sure.
             front.cursor = Cursor::new_invalid();
         }
@@ -181,15 +198,61 @@ impl Framebuffer {
     /// Replaces text contents in a single line of the framebuffer.
     /// All coordinates are in viewport coordinates.
     /// Assumes that control characters have been replaced or escaped.
+    #[inline]
     pub fn replace_text(
         &mut self,
         y: CoordType,
         origin_x: CoordType,
         clip_right: CoordType,
-        text: &str,
+        text: &(impl AsRef<[u8]> + ?Sized),
     ) {
+        self.replace_text_impl(y, origin_x, clip_right, text.as_ref());
+    }
+
+    fn replace_text_impl(
+        &mut self,
+        y: CoordType,
+        origin_x: CoordType,
+        clip_right: CoordType,
+        text: &[u8],
+    ) {
+        let scratch = scratch_arena(None);
+        let sanitized = sanitize_control_chars(&scratch, text);
+
         let back = &mut self.buffers[self.frame_counter & 1];
-        back.text.replace_text(y, origin_x, clip_right, text)
+        back.text.replace_text(y, origin_x, clip_right, &sanitized);
+
+        if let MaybeOwned::Owned(sanitized) = &sanitized {
+            self.highlight_sanitized(y, origin_x, clip_right, sanitized);
+        }
+    }
+
+    /// Highlights the replacements that [`sanitize_control_chars`] made in yellow.
+    #[cold]
+    fn highlight_sanitized(
+        &mut self,
+        y: CoordType,
+        origin_x: CoordType,
+        clip_right: CoordType,
+        sanitized: &SanitizedControlChars,
+    ) {
+        let bg = self.indexed(IndexedColor::Yellow);
+        let fg = self.contrasted(bg);
+        let text = sanitized.text.as_bytes();
+        let mut cfg = MeasurementConfig::new(&text);
+
+        for range in sanitized.unsane_ranges.iter() {
+            // The ranges are sorted, so once we're past the right edge we're done.
+            let left = origin_x + cfg.goto_offset(range.start).visual_pos.x;
+            if left >= clip_right {
+                break;
+            }
+
+            let right = origin_x + cfg.goto_offset(range.end).visual_pos.x;
+            let rect = Rect { left, top: y, right: right.min(clip_right), bottom: y + 1 };
+            self.blend_bg(rect, bg);
+            self.blend_fg(rect, fg);
+        }
     }
 
     /// Draws a scrollbar in the given `track` rectangle.
@@ -293,15 +356,11 @@ impl Framebuffer {
         let mut fract_buf = [0xE2, 0x96, 0x88];
         if top_fract != 0 {
             fract_buf[2] = (0x88 - top_fract) as u8;
-            self.replace_text(thumb_top - 1, track_clipped.left, track_clipped.right, unsafe {
-                std::str::from_utf8_unchecked(&fract_buf)
-            });
+            self.replace_text(thumb_top - 1, track_clipped.left, track_clipped.right, &fract_buf);
         }
         if bottom_fract != 0 {
             fract_buf[2] = (0x88 - bottom_fract) as u8;
-            self.replace_text(thumb_bottom, track_clipped.left, track_clipped.right, unsafe {
-                std::str::from_utf8_unchecked(&fract_buf)
-            });
+            self.replace_text(thumb_bottom, track_clipped.left, track_clipped.right, &fract_buf);
             let rect = Rect {
                 left: track_clipped.left,
                 top: thumb_bottom,
@@ -331,28 +390,25 @@ impl Framebuffer {
         numerator: u32,
         denominator: u32,
     ) -> StraightRgba {
-        let c = self.indexed_colors[index as usize].to_le();
+        let c = self.indexed_colors[index as usize].to_rgba();
         let a = 255 * numerator / denominator;
-        StraightRgba::from_le(a << 24 | (c & 0x00ffffff))
+        StraightRgba::from_rgba((c & 0xffffff00) | a)
     }
 
     /// Returns a color opposite to the brightness of the given `color`.
     pub fn contrasted(&self, color: StraightRgba) -> StraightRgba {
-        let idx = (color.to_ne() as usize).wrapping_mul(HASH_MULTIPLIER) >> CACHE_TABLE_SHIFT;
+        let idx = (color.to_rgba() as usize).wrapping_mul(HASH_MULTIPLIER) >> CACHE_TABLE_SHIFT;
         let slot = self.contrast_colors[idx].get();
         if slot.0 == color { slot.1 } else { self.contrasted_slow(color) }
     }
 
     #[cold]
     fn contrasted_slow(&self, color: StraightRgba) -> StraightRgba {
-        let idx = (color.to_ne() as usize).wrapping_mul(HASH_MULTIPLIER) >> CACHE_TABLE_SHIFT;
-        let contrast = self.auto_colors[Self::is_dark(color) as usize];
+        let idx = (color.to_rgba() as usize).wrapping_mul(HASH_MULTIPLIER) >> CACHE_TABLE_SHIFT;
+        let is_dark = color.as_oklab().lightness() < self.auto_color_threshold;
+        let contrast = self.auto_colors[is_dark as usize];
         self.contrast_colors[idx].set((color, contrast));
         contrast
-    }
-
-    fn is_dark(color: StraightRgba) -> bool {
-        color.as_oklab().lightness() < 0.5
     }
 
     /// Blends the given sRGB color onto the background bitmap.
@@ -414,7 +470,12 @@ impl Framebuffer {
 
     /// Renders the framebuffer contents accumulated since the
     /// last call to `flip()` and returns them serialized as VT.
-    pub fn render<'a>(&mut self, arena: &'a Arena) -> ArenaString<'a> {
+    pub fn render<'a>(&mut self, arena: &'a Arena) -> BString<'a> {
+        // DEC private mode 2026, Synchronized Output, lets us avoid flickering / tearing.
+        const SYNCHRONIZED_OUTPUT_ENABLE: &str = "\x1b[?2026h";
+        const SYNCHRONIZED_OUTPUT_DISABLE: &str = "\x1b[?2026l";
+        const OUTPUT_PREFIX_LEN: usize = SYNCHRONIZED_OUTPUT_ENABLE.len();
+
         let idx = self.frame_counter & 1;
         // Borrows the front/back buffers without letting Rust know that we have a reference to self.
         // SAFETY: Well this is certainly correct, but whether Rust and its strict rules likes it is another question.
@@ -424,6 +485,10 @@ impl Framebuffer {
             let front = &*ptr.add(1 - idx);
             (back, front)
         };
+
+        if front.text.size.is_empty() {
+            return BString::empty();
+        }
 
         let mut front_lines = front.text.lines.iter(); // hahaha
         let mut front_bgs = front.bg_bitmap.iter();
@@ -435,10 +500,12 @@ impl Framebuffer {
         let mut back_fgs = back.fg_bitmap.iter();
         let mut back_attrs = back.attributes.iter();
 
-        let mut result = ArenaString::new_in(arena);
+        let mut result = BString::empty();
         let mut last_bg = u64::MAX;
         let mut last_fg = u64::MAX;
         let mut last_attr = Attributes::None;
+
+        result.push_str(arena, SYNCHRONIZED_OUTPUT_ENABLE);
 
         for y in 0..front.text.size.height {
             // SAFETY: The only thing that changes the size of these containers,
@@ -467,10 +534,13 @@ impl Framebuffer {
             let mut cfg = MeasurementConfig::new(&line_bytes);
             let mut chunk_end = 0;
 
-            if result.is_empty() {
-                result.push_str("\x1b[m");
+            // Since we don't retain the `last_attr` between frames and start with
+            // `last_attr = None` we have to reset all attributes to get a clean
+            // initial state. This only applies if we print any text, of course.
+            if result.len() <= OUTPUT_PREFIX_LEN {
+                result.push_str(arena, "\x1b[m");
             }
-            _ = write!(result, "\x1b[{};1H", y + 1);
+            arena_write_fmt!(arena, result, "\x1b[{};1H", y + 1);
 
             while {
                 let bg = back_bg[chunk_end];
@@ -486,30 +556,44 @@ impl Framebuffer {
                         && back_attr[chunk_end] == attr
                 } {}
 
-                if last_bg != bg.to_ne() as u64 {
-                    last_bg = bg.to_ne() as u64;
-                    self.format_color(&mut result, false, bg);
+                if last_bg != bg.to_rgba() as u64 {
+                    last_bg = bg.to_rgba() as u64;
+                    self.format_color(arena, &mut result, false, bg);
                 }
 
-                if last_fg != fg.to_ne() as u64 {
-                    last_fg = fg.to_ne() as u64;
-                    self.format_color(&mut result, true, fg);
+                if last_fg != fg.to_rgba() as u64 {
+                    last_fg = fg.to_rgba() as u64;
+                    self.format_color(arena, &mut result, true, fg);
                 }
 
                 if last_attr != attr {
                     let diff = last_attr ^ attr;
+                    if diff.is(Attributes::Bold) {
+                        if attr.is(Attributes::Bold) {
+                            result.push_str(arena, "\x1b[1m");
+                        } else {
+                            result.push_str(arena, "\x1b[22m");
+                        }
+                    }
                     if diff.is(Attributes::Italic) {
                         if attr.is(Attributes::Italic) {
-                            result.push_str("\x1b[3m");
+                            result.push_str(arena, "\x1b[3m");
                         } else {
-                            result.push_str("\x1b[23m");
+                            result.push_str(arena, "\x1b[23m");
                         }
                     }
                     if diff.is(Attributes::Underlined) {
                         if attr.is(Attributes::Underlined) {
-                            result.push_str("\x1b[4m");
+                            result.push_str(arena, "\x1b[4m");
                         } else {
-                            result.push_str("\x1b[24m");
+                            result.push_str(arena, "\x1b[24m");
+                        }
+                    }
+                    if diff.is(Attributes::Strikethrough) {
+                        if attr.is(Attributes::Strikethrough) {
+                            result.push_str(arena, "\x1b[9m");
+                        } else {
+                            result.push_str(arena, "\x1b[29m");
                         }
                     }
                     last_attr = attr;
@@ -517,7 +601,7 @@ impl Framebuffer {
 
                 let beg = cfg.cursor().offset;
                 let end = cfg.goto_visual(Point { x: chunk_end as CoordType, y: 0 }).offset;
-                result.push_str(&back_line[beg..end]);
+                result.push_str(arena, &back_line[beg..end]);
 
                 chunk_end < back_bg.len()
             } {}
@@ -526,12 +610,13 @@ impl Framebuffer {
         // If the cursor has changed since the last frame we naturally need to update it,
         // but this also applies if the code above wrote to the screen,
         // as it uses CUP sequences to reposition the cursor for writing.
-        if !result.is_empty() || back.cursor != front.cursor {
+        if result.len() > OUTPUT_PREFIX_LEN || back.cursor != front.cursor {
             if back.cursor.pos.x >= 0 && back.cursor.pos.y >= 0 {
                 // CUP to the cursor position.
                 // DECSCUSR to set the cursor style.
                 // DECTCEM to show the cursor.
-                _ = write!(
+                arena_write_fmt!(
+                    arena,
                     result,
                     "\x1b[{};{}H\x1b[{} q\x1b[?25h",
                     back.cursor.pos.y + 1,
@@ -540,14 +625,40 @@ impl Framebuffer {
                 );
             } else {
                 // DECTCEM to hide the cursor.
-                result.push_str("\x1b[?25l");
+                result.push_str(arena, "\x1b[?25l");
+            }
+        }
+
+        if !result.is_empty() {
+            if result.len() <= 512 {
+                // Synchronized Output carries a certain overhead in most terminals that implement it.
+                // It can be slightly beneficial to avoid this. The problem is that there's no amount of
+                // bytes where a write into a TTY is rendered atomically. But IME, 512 bytes is pretty safe.
+                //
+                // Although, there may be a part in this story where the code primarily exists, because I found
+                // the thought of cutting off the head of the string while keeping its spare capacity hilarious.
+                unsafe {
+                    let (mut ptr, mut len, mut cap) = result.into_raw_parts();
+                    ptr = ptr.add(SYNCHRONIZED_OUTPUT_ENABLE.len());
+                    len -= SYNCHRONIZED_OUTPUT_ENABLE.len();
+                    cap -= SYNCHRONIZED_OUTPUT_ENABLE.len();
+                    result = BString::from_raw_parts(ptr, len, cap);
+                }
+            } else {
+                result.push_str(arena, SYNCHRONIZED_OUTPUT_DISABLE);
             }
         }
 
         result
     }
 
-    fn format_color(&self, dst: &mut ArenaString, fg: bool, mut color: StraightRgba) {
+    fn format_color<'a>(
+        &self,
+        arena: &'a Arena,
+        dst: &mut BString<'a>,
+        fg: bool,
+        mut color: StraightRgba,
+    ) {
         let typ = if fg { '3' } else { '4' };
 
         // Some terminals support transparent backgrounds which are used
@@ -563,8 +674,8 @@ impl Framebuffer {
         // the output slightly and ensures that we keep "default foreground"
         // and "color that happens to be default foreground" separate.
         // (This also applies to the background color by the way.)
-        if color.to_ne() == 0 {
-            _ = write!(dst, "\x1b[{typ}9m");
+        if color.to_rgba() == 0 {
+            arena_write_fmt!(arena, dst, "\x1b[{typ}9m");
             return;
         }
 
@@ -577,7 +688,7 @@ impl Framebuffer {
         let r = color.red();
         let g = color.green();
         let b = color.blue();
-        _ = write!(dst, "\x1b[{typ}8;2;{r};{g};{b}m");
+        arena_write_fmt!(arena, dst, "\x1b[{typ}8;2;{r};{g};{b}m");
     }
 }
 
@@ -599,6 +710,7 @@ struct LineBuffer {
 
 impl LineBuffer {
     fn new(size: Size) -> Self {
+        debug_assert!(!size.is_empty());
         Self { lines: vec![String::new(); size.height as usize], size }
     }
 
@@ -746,6 +858,7 @@ struct Bitmap {
 
 impl Bitmap {
     fn new(size: Size) -> Self {
+        debug_assert!(!size.is_empty());
         Self { data: vec![StraightRgba::zero(); (size.width * size.height) as usize], size }
     }
 
@@ -820,16 +933,16 @@ pub struct Attributes(u8);
 #[allow(non_upper_case_globals)]
 impl Attributes {
     pub const None: Self = Self(0);
-    pub const Italic: Self = Self(0b1);
-    pub const Underlined: Self = Self(0b10);
-    pub const All: Self = Self(0b11);
+    pub const Bold: Self = Self(1);
+    pub const Italic: Self = Self(2);
+    pub const Underlined: Self = Self(4);
+    pub const Strikethrough: Self = Self(8);
+    pub const All: Self = Self(16 - 1);
 
     pub const fn is(self, attr: Self) -> bool {
         (self.0 & attr.0) == attr.0
     }
 }
-
-unsafe impl MemsetSafe for Attributes {}
 
 impl BitOr for Attributes {
     type Output = Self;
@@ -856,6 +969,7 @@ struct AttributeBuffer {
 
 impl AttributeBuffer {
     fn new(size: Size) -> Self {
+        debug_assert!(!size.is_empty());
         Self { data: vec![Default::default(); (size.width * size.height) as usize], size }
     }
 

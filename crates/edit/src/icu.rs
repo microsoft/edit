@@ -5,17 +5,54 @@
 
 use std::cmp::Ordering;
 use std::ffi::{CStr, c_char};
-use std::mem;
 use std::mem::MaybeUninit;
 use std::ops::Range;
 use std::ptr::{null, null_mut};
+use std::sync::OnceLock;
+use std::{fmt, mem};
 
-use stdext::arena::{Arena, ArenaString, scratch_arena};
-use stdext::arena_format;
-
+use crate::arena::{Arena, arena_format, scratch_arena};
 use crate::buffer::TextBuffer;
-use crate::unicode::Utf8Chars;
-use crate::{apperr, sys};
+use crate::collections::{BString, BVec};
+use crate::sys;
+use crate::unicode::{Utf8Chars, utf8_decode_last};
+
+pub(crate) const ILLEGAL_ARGUMENT_ERROR: Error = Error(1); // U_ILLEGAL_ARGUMENT_ERROR
+pub const ICU_MISSING_ERROR: Error = Error(0);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Error(u32);
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn format(code: u32) -> &'static str {
+            let Ok(f) = init_if_needed() else {
+                return "";
+            };
+
+            let status = icu_ffi::UErrorCode::new(code);
+            let ptr = unsafe { (f.u_errorName)(status) };
+            if ptr.is_null() {
+                return "";
+            }
+
+            let str = unsafe { CStr::from_ptr(ptr) };
+            str.to_str().unwrap_or("")
+        }
+
+        let code = self.0;
+        if code != 0
+            && let msg = format(code)
+            && !msg.is_empty()
+        {
+            write!(f, "ICU Error: {msg}")
+        } else {
+            write!(f, "ICU Error: {code:#08x}")
+        }
+    }
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy)]
 pub struct Encoding {
@@ -37,12 +74,12 @@ pub fn get_available_encodings() -> &'static Encodings {
     unsafe {
         if ENCODINGS.all.is_empty() {
             let scratch = scratch_arena(None);
-            let mut preferred = Vec::new_in(&*scratch);
-            let mut alternative = Vec::new_in(&*scratch);
+            let mut preferred = BVec::empty();
+            let mut alternative = BVec::empty();
 
             // These encodings are always available.
-            preferred.push(Encoding { label: "UTF-8", canonical: "UTF-8" });
-            preferred.push(Encoding { label: "UTF-8 BOM", canonical: "UTF-8 BOM" });
+            preferred.push(&*scratch, Encoding { label: "UTF-8", canonical: "UTF-8" });
+            preferred.push(&*scratch, Encoding { label: "UTF-8 BOM", canonical: "UTF-8 BOM" });
 
             if let Ok(f) = init_if_needed() {
                 let mut n = 0;
@@ -65,14 +102,14 @@ pub fn get_available_encodings() -> &'static Encodings {
                     let mut status = icu_ffi::U_ZERO_ERROR;
                     let mime = (f.ucnv_getStandardName)(
                         name.as_ptr(),
-                        c"MIME".as_ptr() as *const _,
+                        c"MIME".as_ptr().cast(),
                         &mut status,
                     );
                     if !mime.is_null() && status.is_success() {
                         let mime = CStr::from_ptr(mime).to_str().unwrap_unchecked();
-                        preferred.push(Encoding { label: mime, canonical: name });
+                        preferred.push(&*scratch, Encoding { label: mime, canonical: name });
                     } else {
-                        alternative.push(Encoding { label: name, canonical: name });
+                        alternative.push(&*scratch, Encoding { label: name, canonical: name });
                     }
                 }
             }
@@ -90,31 +127,6 @@ pub fn get_available_encodings() -> &'static Encodings {
         }
 
         &ENCODINGS
-    }
-}
-
-/// Formats the given ICU error code into a human-readable string.
-pub fn apperr_format(f: &mut std::fmt::Formatter<'_>, code: u32) -> std::fmt::Result {
-    fn format(code: u32) -> &'static str {
-        let Ok(f) = init_if_needed() else {
-            return "";
-        };
-
-        let status = icu_ffi::UErrorCode::new(code);
-        let ptr = unsafe { (f.u_errorName)(status) };
-        if ptr.is_null() {
-            return "";
-        }
-
-        let str = unsafe { CStr::from_ptr(ptr) };
-        str.to_str().unwrap_or("")
-    }
-
-    let msg = format(code);
-    if !msg.is_empty() {
-        write!(f, "ICU Error: {msg}")
-    } else {
-        write!(f, "ICU Error: {code:#08x}")
     }
 }
 
@@ -149,7 +161,7 @@ impl<'pivot> Converter<'pivot> {
         pivot_buffer: &'pivot mut [MaybeUninit<u16>],
         source_encoding: &str,
         target_encoding: &str,
-    ) -> apperr::Result<Self> {
+    ) -> Result<Self> {
         let f = init_if_needed()?;
 
         let arena = scratch_arena(None);
@@ -169,13 +181,13 @@ impl<'pivot> Converter<'pivot> {
             return Err(status.as_error());
         }
 
-        let pivot_source = pivot_buffer.as_mut_ptr() as *mut u16;
+        let pivot_source = pivot_buffer.as_mut_ptr().cast::<u16>();
         let pivot_target = unsafe { pivot_source.add(pivot_buffer.len()) };
 
         Ok(Self { source, target, pivot_buffer, pivot_source, pivot_target, reset: true })
     }
 
-    fn append_nul<'a>(arena: &'a Arena, input: &str) -> ArenaString<'a> {
+    fn append_nul<'a>(arena: &'a Arena, input: &str) -> BString<'a> {
         arena_format!(arena, "{}\0", input)
     }
 
@@ -197,18 +209,18 @@ impl<'pivot> Converter<'pivot> {
         &mut self,
         input: &[u8],
         output: &mut [MaybeUninit<u8>],
-    ) -> apperr::Result<(usize, usize)> {
+    ) -> Result<(usize, usize)> {
         let f = assume_loaded();
 
         let input_beg = input.as_ptr();
         let input_end = unsafe { input_beg.add(input.len()) };
         let mut input_ptr = input_beg;
 
-        let output_beg = output.as_mut_ptr() as *mut u8;
+        let output_beg = output.as_mut_ptr().cast::<u8>();
         let output_end = unsafe { output_beg.add(output.len()) };
         let mut output_ptr = output_beg;
 
-        let pivot_beg = self.pivot_buffer.as_mut_ptr() as *mut u16;
+        let pivot_beg = self.pivot_buffer.as_mut_ptr().cast::<u16>();
         let pivot_end = unsafe { pivot_beg.add(self.pivot_buffer.len()) };
 
         let flush = input.is_empty();
@@ -303,7 +315,7 @@ impl Text {
     ///
     /// The caller must ensure that the given [`TextBuffer`]
     /// outlives the returned `Text` instance.
-    pub unsafe fn new(tb: &TextBuffer) -> apperr::Result<Self> {
+    pub unsafe fn new(tb: &TextBuffer) -> Result<Self> {
         let f = init_if_needed()?;
 
         let mut status = icu_ffi::U_ZERO_ERROR;
@@ -346,7 +358,7 @@ fn text_buffer_from_utext<'a>(ut: &icu_ffi::UText) -> &'a TextBuffer {
 }
 
 fn double_cache_from_utext<'a>(ut: &icu_ffi::UText) -> &'a mut DoubleCache {
-    unsafe { &mut *(ut.p_extra as *mut DoubleCache) }
+    unsafe { &mut *ut.p_extra.cast() }
 }
 
 extern "C" fn utext_clone(
@@ -389,37 +401,39 @@ extern "C" fn utext_native_length(ut: &mut icu_ffi::UText) -> i64 {
 }
 
 extern "C" fn utext_access(ut: &mut icu_ffi::UText, native_index: i64, forward: bool) -> bool {
-    if let Some(cache) = utext_access_impl(ut, native_index, forward) {
-        let native_off = native_index as usize - cache.utf8_range.start;
-        ut.chunk_contents = cache.utf16.as_ptr();
-        ut.chunk_length = cache.utf16_len as i32;
-        ut.chunk_offset = cache.utf8_to_utf16_offsets[native_off] as i32;
-        ut.chunk_native_start = cache.utf8_range.start as i64;
-        ut.chunk_native_limit = cache.utf8_range.end as i64;
-        ut.native_indexing_limit = cache.native_indexing_limit as i32;
+    let tb = text_buffer_from_utext(ut);
+    let length = tb.text_length();
+
+    // ICU may ask for out-of-bound indices and it's on us to clamp it.
+    // The chunk is "accessible" when the index with the given reading direction will produce text.
+    let native_index = native_index.clamp(0, length as i64) as usize;
+    let accessible = if forward { native_index < length } else { native_index > 0 };
+
+    // When we're asked to load text at the absolute start or end of the buffer,
+    // we must enforce forward and reverse reading respectively.
+    // This ensures we give the caller a valid chunk and don't waste the request.
+    let load_forward = if native_index == 0 {
         true
-    } else {
+    } else if native_index >= length {
         false
-    }
+    } else {
+        forward
+    };
+    let cache = utext_access_impl(ut, native_index, load_forward);
+
+    let native_off = native_index - cache.utf8_range.start;
+    ut.chunk_contents = cache.utf16.as_ptr();
+    ut.chunk_length = cache.utf16_len as i32;
+    ut.chunk_offset = cache.utf8_to_utf16_offsets[native_off] as i32;
+    ut.chunk_native_start = cache.utf8_range.start as i64;
+    ut.chunk_native_limit = cache.utf8_range.end as i64;
+    ut.native_indexing_limit = cache.native_indexing_limit as i32;
+    accessible
 }
 
-fn utext_access_impl<'a>(
-    ut: &mut icu_ffi::UText,
-    native_index: i64,
-    forward: bool,
-) -> Option<&'a mut Cache> {
+fn utext_access_impl<'a>(ut: &mut icu_ffi::UText, native_index: usize, forward: bool) -> &'a Cache {
     let tb = text_buffer_from_utext(ut);
-    let mut index_contained = native_index;
-
-    if !forward {
-        index_contained -= 1;
-    }
-    if index_contained < 0 || index_contained as usize >= tb.text_length() {
-        return None;
-    }
-
-    let index_contained = index_contained as usize;
-    let native_index = native_index as usize;
+    let index_contained = if forward { native_index } else { native_index - 1 };
     let double_cache = double_cache_from_utext(ut);
     let dirty = ut.a != tb.generation() as i64;
 
@@ -434,53 +448,55 @@ fn utext_access_impl<'a>(
         ut.a = tb.generation() as i64;
     } else {
         // Check if one of the caches already contains the requested range.
-        for (i, cache) in double_cache.cache.iter_mut().enumerate() {
-            if cache.utf8_range.contains(&index_contained) {
-                double_cache.mru = i != 0;
-                return Some(cache);
-            }
+        //
+        // TODO: Due to borrowing issues in stable Rust 1.99 (and possibly subsequent versions),
+        // we cannot use any methods on double_cache (e.g. iterators or indexing helpers).
+        if double_cache.cache[0].utf8_range.contains(&index_contained) {
+            double_cache.mru = false; // aka 0
+            return &double_cache.cache[0];
+        } else if double_cache.cache[1].utf8_range.contains(&index_contained) {
+            double_cache.mru = true; // aka 1
+            return &double_cache.cache[1];
         }
     }
 
     // Turn the least recently used cache into the most recently used one.
-    let double_cache = double_cache_from_utext(ut);
     double_cache.mru = !double_cache.mru;
     let cache = &mut double_cache.cache[double_cache.mru as usize];
 
     // In order to safely fit any UTF-8 character into our cache,
     // we must assume the worst case of a 4-byte long encoding.
     const UTF16_LEN_LIMIT: usize = CACHE_SIZE - 4;
-    let utf8_len_limit;
-    let native_start;
 
-    if forward {
-        utf8_len_limit = (tb.text_length() - native_index).min(UTF16_LEN_LIMIT);
-        native_start = native_index;
+    let mut native_start = if forward {
+        native_index
     } else {
-        // The worst case ratio for UTF-8 to UTF-16 is 1:1, when the text is ASCII.
-        // This allows us to safely subtract the UTF-16 buffer size
-        // and assume that whatever we read as UTF-8 will fit.
-        // TODO: Test what happens if you have lots of invalid UTF-8 text blow up to U+FFFD.
-        utf8_len_limit = native_index.min(UTF16_LEN_LIMIT);
+        // -3 ensures we can read backward and find a codepoint boundary.
+        native_index.saturating_sub(UTF16_LEN_LIMIT - 3)
+    };
 
-        // Since simply subtracting an offset may end up in the middle of a codepoint sequence,
-        // we must align the offset to the next codepoint boundary.
-        // Here we skip trail bytes until we find a lead.
-        let mut beg = native_index - utf8_len_limit;
-        let chunk = tb.read_forward(beg);
-        for &c in chunk {
-            if c & 0b1100_0000 != 0b1000_0000 {
-                break;
-            }
-            beg += 1;
+    // Adjust `native_start` to the start of a valid UTF-8 character.
+    // This mimics ICU's `U8_SET_CP_START` and is crucial, because ICU
+    // makes no promises about the alignment of the requested indices.
+    //
+    // TODO: It may be worth avoiding this if requested index
+    // neighbors the previous block during linear scans by ICU.
+    if native_start < tb.text_length() {
+        let off = native_start + 1;
+        let chunk = tb.read_backward(off);
+        if let Some((_, rest)) = utf8_decode_last(chunk) {
+            let delta = chunk.len() - rest.len();
+            native_start = off - delta;
         }
-
-        native_start = beg;
     }
 
+    let utf8_len_limit = if forward {
+        (tb.text_length() - native_start).min(UTF16_LEN_LIMIT)
+    } else {
+        native_index - native_start
+    };
+
     // Translate the given range from UTF-8 to UTF-16.
-    // NOTE: This code makes the assumption that the `native_index` is always
-    // at UTF-8 codepoint boundaries which technically isn't guaranteed.
     let mut utf16_len = 0;
     let mut utf8_len = 0;
     let mut ascii_len = 0;
@@ -517,16 +533,12 @@ fn utext_access_impl<'a>(
             utf16_len += len;
             utf8_len += len;
             it.seek(len);
-            if ascii_len >= UTF16_LEN_LIMIT {
+            if utf8_len >= utf8_len_limit {
                 break;
             }
         }
 
-        loop {
-            let Some(c) = it.next() else {
-                break;
-            };
-
+        while let Some(c) = it.next() {
             // Thanks to our `if utf16_len >= UTF16_LEN_LIMIT` check,
             // we can safely assume that this will fit.
             unsafe {
@@ -571,7 +583,7 @@ fn utext_access_impl<'a>(
     // literally half the CPU time is spent on it.
     cache.native_indexing_limit = ascii_len;
     cache.utf8_range = native_start..native_limit;
-    Some(cache)
+    cache
 }
 
 extern "C" fn utext_map_offset_to_native(ut: &icu_ffi::UText) -> i64 {
@@ -623,14 +635,14 @@ impl Regex {
     /// # Safety
     ///
     /// The caller must ensure that the given `Text` outlives the returned `Regex` instance.
-    pub unsafe fn new(pattern: &str, flags: i32, text: &Text) -> apperr::Result<Self> {
+    pub unsafe fn new(pattern: &str, flags: i32, text: &Text) -> Result<Self> {
         let f = init_if_needed()?;
         unsafe {
             let scratch = scratch_arena(None);
-            let mut utf16 = Vec::new_in(&*scratch);
+            let mut utf16 = BVec::empty();
             let mut status = icu_ffi::U_ZERO_ERROR;
 
-            utf16.extend(pattern.encode_utf16());
+            utf16.extend_sloppy(&*scratch, pattern.encode_utf16());
 
             let ptr = (f.uregex_open)(
                 utf16.as_ptr(),
@@ -652,6 +664,22 @@ impl Regex {
         }
     }
 
+    /// Advances to the next match and yields its range.
+    #[allow(clippy::should_implement_trait, reason = "no fallible iterators in the stdlib")]
+    pub fn next(&mut self) -> Result<Option<Range<usize>>> {
+        let f = assume_loaded();
+
+        let mut status = icu_ffi::U_ZERO_ERROR;
+        let ok = unsafe { (f.uregex_findNext)(self.0, &mut status) };
+        if status.is_failure() {
+            Err(status.as_error())
+        } else if ok {
+            Ok(self.group(0))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Updates the regex pattern with the given text.
     /// If the text contents have changed, you can pass the same text as you used
     /// initially and it'll trigger ICU to reload the text and invalidate its caches.
@@ -660,7 +688,7 @@ impl Regex {
     ///
     /// The caller must ensure that the given `Text` outlives the `Regex` instance.
     pub unsafe fn set_text(&mut self, text: &mut Text, offset: usize) {
-        // Get `utext_access_impl` to detect the `TextBuffer::generation` change,
+        // Get `utext_access` to detect the `TextBuffer::generation` change,
         // and refresh its contents. This ensures that ICU doesn't reuse
         // stale `UText::chunk_contents`, as it has no way tell that it's stale.
         utext_access(text.0, offset as i64, true);
@@ -706,22 +734,6 @@ impl Regex {
     }
 }
 
-impl Iterator for Regex {
-    type Item = Range<usize>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let f = assume_loaded();
-
-        let mut status = icu_ffi::U_ZERO_ERROR;
-        let ok = unsafe { (f.uregex_findNext)(self.0, &mut status) };
-        if !ok {
-            return None;
-        }
-
-        self.group(0)
-    }
-}
-
 static mut ROOT_COLLATOR: Option<*mut icu_ffi::UCollator> = None;
 
 /// Compares two UTF-8 strings for sorting using ICU's collation algorithm.
@@ -734,6 +746,27 @@ pub fn compare_strings(a: &[u8], b: &[u8]) -> Ordering {
             if let Ok(f) = init_if_needed() {
                 let mut status = icu_ffi::U_ZERO_ERROR;
                 coll = (f.ucol_open)(c"".as_ptr(), &mut status);
+                // Turns on Unicode normalization. I'm not 100% sure if it's needed, but it only has a
+                // small-ish performance impact and sounds like it's required for correct filename sorting.
+                (f.ucol_setAttribute)(
+                    coll,
+                    icu_ffi::UCOL_NORMALIZATION_MODE,
+                    icu_ffi::UCOL_ON,
+                    &mut status,
+                );
+                // Ensure that "file2" < "file10", even though '2' > '1'.
+                // NOTE: This has a _huge_ performance impact. It's roughly 5x slower for our purpose of
+                // sorting filenames. If it becomes an issue, we could use `ucol_getSortKey` (only +25%).
+                // (`ucol_strcollUTF8` is faster if `UCOL_NUMERIC_COLLATION` isn't used.)
+                (f.ucol_setAttribute)(
+                    coll,
+                    icu_ffi::UCOL_NUMERIC_COLLATION,
+                    icu_ffi::UCOL_ON,
+                    &mut status,
+                );
+                if status.is_failure() {
+                    coll = null_mut();
+                }
             }
 
             ROOT_COLLATOR = Some(coll);
@@ -783,13 +816,15 @@ fn compare_strings_ascii(a: &[u8], b: &[u8]) -> Ordering {
     // case-insensitive equal, because then we use that as a fallback.
     while let Some((&a, &b)) = iter.next() {
         if a != b {
-            let mut order = a.cmp(&b);
             let la = a.to_ascii_lowercase();
             let lb = b.to_ascii_lowercase();
+            let mut order = la.cmp(&lb);
 
-            if la == lb {
-                // High weight: Find the first character which
-                // differs case-insensitively.
+            if order == Ordering::Equal {
+                // High weight: Find the first character which differs case-insensitively.
+                // Otherwise, it falls back to (or rather: defaults to) a case-sensitive comparison.
+                order = a.cmp(&b);
+
                 for (a, b) in iter {
                     let la = a.to_ascii_lowercase();
                     let lb = b.to_ascii_lowercase();
@@ -815,7 +850,7 @@ static mut ROOT_CASEMAP: Option<*mut icu_ffi::UCaseMap> = None;
 ///
 /// Case folding differs from lower case in that the output is primarily useful
 /// to machines for comparisons. It's like applying Unicode normalization.
-pub fn fold_case<'a>(arena: &'a Arena, input: &str) -> ArenaString<'a> {
+pub fn fold_case<'a>(arena: &'a Arena, input: &str) -> BString<'a> {
     // OnceCell for people that want to put it into a static.
     #[allow(static_mut_refs)]
     let casemap = unsafe {
@@ -833,20 +868,20 @@ pub fn fold_case<'a>(arena: &'a Arena, input: &str) -> ArenaString<'a> {
     if !casemap.is_null() {
         let f = assume_loaded();
         let mut status = icu_ffi::U_ZERO_ERROR;
-        let mut output = Vec::new_in(arena);
+        let mut output = BVec::empty();
         let mut output_len;
 
         // First, guess the output length:
         // TODO: What's a good heuristic here?
         {
-            output.reserve_exact(input.len() + 16);
+            output.reserve_exact(arena, input.len() + 16);
             let output = output.spare_capacity_mut();
             output_len = unsafe {
                 (f.ucasemap_utf8FoldCase)(
                     casemap,
-                    output.as_mut_ptr() as *mut _,
+                    output.as_mut_ptr().cast(),
                     output.len() as i32,
-                    input.as_ptr() as *const _,
+                    input.as_ptr().cast(),
                     input.len() as i32,
                     &mut status,
                 )
@@ -855,14 +890,15 @@ pub fn fold_case<'a>(arena: &'a Arena, input: &str) -> ArenaString<'a> {
 
         // If that failed to fit, retry with the correct length.
         if status == icu_ffi::U_BUFFER_OVERFLOW_ERROR && output_len > 0 {
-            output.reserve_exact(output_len as usize);
+            output.reserve_exact(arena, output_len as usize);
             let output = output.spare_capacity_mut();
+            status = icu_ffi::U_ZERO_ERROR;
             output_len = unsafe {
                 (f.ucasemap_utf8FoldCase)(
                     casemap,
-                    output.as_mut_ptr() as *mut _,
+                    output.as_mut_ptr().cast(),
                     output.len() as i32,
-                    input.as_ptr() as *const _,
+                    input.as_ptr().cast(),
                     input.len() as i32,
                     &mut status,
                 )
@@ -873,11 +909,11 @@ pub fn fold_case<'a>(arena: &'a Arena, input: &str) -> ArenaString<'a> {
             unsafe {
                 output.set_len(output_len as usize);
             }
-            return unsafe { ArenaString::from_utf8_unchecked(output) };
+            return unsafe { BString::from_utf8_unchecked(output) };
         }
     }
 
-    let mut result = ArenaString::from_str(arena, input);
+    let mut result = BString::from_str(arena, input);
     for b in unsafe { result.as_bytes_mut() } {
         b.make_ascii_lowercase();
     }
@@ -912,6 +948,7 @@ struct LibraryFunctions {
 
     // LIBICUI18N_PROC_NAMES
     ucol_open: icu_ffi::ucol_open,
+    ucol_setAttribute: icu_ffi::ucol_setAttribute,
     ucol_strcollUTF8: icu_ffi::ucol_strcollUTF8,
     uregex_open: icu_ffi::uregex_open,
     uregex_close: icu_ffi::uregex_close,
@@ -927,7 +964,8 @@ struct LibraryFunctions {
 macro_rules! proc_name {
     ($s:literal) => {
         concat!(env!("EDIT_CFG_ICU_EXPORT_PREFIX"), $s, env!("EDIT_CFG_ICU_EXPORT_SUFFIX"), "\0")
-            .as_ptr() as *const c_char
+            .as_ptr()
+            .cast()
     };
 }
 
@@ -946,8 +984,9 @@ const LIBICUUC_PROC_NAMES: [*const c_char; 10] = [
 ];
 
 // Found in libicui18n.so on UNIX, icuin.dll/icu.dll on Windows.
-const LIBICUI18N_PROC_NAMES: [*const c_char; 11] = [
+const LIBICUI18N_PROC_NAMES: [*const c_char; 12] = [
     proc_name!("ucol_open"),
+    proc_name!("ucol_setAttribute"),
     proc_name!("ucol_strcollUTF8"),
     proc_name!("uregex_open"),
     proc_name!("uregex_close"),
@@ -960,28 +999,18 @@ const LIBICUI18N_PROC_NAMES: [*const c_char; 11] = [
     proc_name!("uregex_end64"),
 ];
 
-enum LibraryFunctionsState {
-    Uninitialized,
-    Failed,
-    Loaded(LibraryFunctions),
-}
+static LIBRARY_FUNCTIONS: OnceLock<Option<LibraryFunctions>> = OnceLock::new();
 
-static mut LIBRARY_FUNCTIONS: LibraryFunctionsState = LibraryFunctionsState::Uninitialized;
-
-pub fn init() -> apperr::Result<()> {
+pub fn init() -> Result<()> {
     init_if_needed()?;
     Ok(())
 }
 
-#[allow(static_mut_refs)]
-fn init_if_needed() -> apperr::Result<&'static LibraryFunctions> {
-    #[cold]
-    fn load() {
+fn init_if_needed() -> Result<&'static LibraryFunctions> {
+    fn load() -> Option<LibraryFunctions> {
         unsafe {
-            LIBRARY_FUNCTIONS = LibraryFunctionsState::Failed;
-
             let Ok(icu) = sys::load_icu() else {
-                return;
+                return None;
             };
 
             type TransparentFunction = unsafe extern "C" fn() -> *const ();
@@ -1002,7 +1031,7 @@ fn init_if_needed() -> apperr::Result<&'static LibraryFunctions> {
             );
 
             let mut funcs = MaybeUninit::<LibraryFunctions>::uninit();
-            let mut ptr = funcs.as_mut_ptr() as *mut TransparentFunction;
+            let mut ptr = funcs.as_mut_ptr().cast::<TransparentFunction>();
 
             #[cfg(edit_icu_renaming_auto_detect)]
             let scratch_outer = scratch_arena(None);
@@ -1025,7 +1054,7 @@ fn init_if_needed() -> apperr::Result<&'static LibraryFunctions> {
                             "Failed to load ICU function: {:?}",
                             CStr::from_ptr(name)
                         );
-                        return;
+                        return None;
                     };
 
                     ptr.write(func);
@@ -1033,27 +1062,20 @@ fn init_if_needed() -> apperr::Result<&'static LibraryFunctions> {
                 }
             }
 
-            LIBRARY_FUNCTIONS = LibraryFunctionsState::Loaded(funcs.assume_init());
+            Some(funcs.assume_init())
         }
     }
 
-    unsafe {
-        if matches!(&LIBRARY_FUNCTIONS, LibraryFunctionsState::Uninitialized) {
-            load();
-        }
-    }
-
-    match unsafe { &LIBRARY_FUNCTIONS } {
-        LibraryFunctionsState::Loaded(f) => Ok(f),
-        _ => Err(apperr::APP_ICU_MISSING),
+    match LIBRARY_FUNCTIONS.get_or_init(load) {
+        Some(f) => Ok(f),
+        None => Err(ICU_MISSING_ERROR),
     }
 }
 
-#[allow(static_mut_refs)]
 fn assume_loaded() -> &'static LibraryFunctions {
-    match unsafe { &LIBRARY_FUNCTIONS } {
-        LibraryFunctionsState::Loaded(f) => f,
-        _ => unreachable!(),
+    match LIBRARY_FUNCTIONS.get() {
+        Some(Some(f)) => f,
+        _ => unsafe { std::hint::unreachable_unchecked() },
     }
 }
 
@@ -1062,7 +1084,7 @@ mod icu_ffi {
 
     use std::ffi::{c_char, c_int, c_void};
 
-    use crate::apperr;
+    use super::Error;
 
     #[derive(Copy, Clone, Eq, PartialEq)]
     #[repr(transparent)]
@@ -1081,9 +1103,9 @@ mod icu_ffi {
             self.0 > 0
         }
 
-        pub fn as_error(&self) -> apperr::Error {
+        pub fn as_error(&self) -> Error {
             debug_assert!(self.0 > 0);
-            apperr::Error::new_icu(self.0 as u32)
+            Error(self.0 as u32)
         }
     }
 
@@ -1153,6 +1175,13 @@ mod icu_ffi {
 
     pub type ucol_open =
         unsafe extern "C" fn(loc: *const c_char, status: &mut UErrorCode) -> *mut UCollator;
+
+    pub type ucol_setAttribute =
+        unsafe extern "C" fn(coll: *mut UCollator, attr: i32, value: i32, status: &mut UErrorCode);
+
+    pub const UCOL_NORMALIZATION_MODE: i32 = 4;
+    pub const UCOL_NUMERIC_COLLATION: i32 = 7;
+    pub const UCOL_ON: i32 = 17;
 
     pub type ucol_strcollUTF8 = unsafe extern "C" fn(
         coll: *mut UCollator,
@@ -1338,6 +1367,9 @@ mod tests {
         assert_eq!(compare_strings_ascii(b"abcd", b"abc"), Ordering::Greater);
         // Same chars, different cases - 1st char wins
         assert_eq!(compare_strings_ascii(b"AbC", b"aBc"), Ordering::Less);
+        // Different chars, different cases
+        assert_eq!(compare_strings_ascii(b"a", b"B"), Ordering::Less);
+        assert_eq!(compare_strings_ascii(b"B", b"a"), Ordering::Greater);
         // Different chars, different cases - 2nd char wins, because it differs
         assert_eq!(compare_strings_ascii(b"hallo", b"Hello"), Ordering::Less);
         assert_eq!(compare_strings_ascii(b"Hello", b"hallo"), Ordering::Greater);

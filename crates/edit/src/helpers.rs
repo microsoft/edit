@@ -3,14 +3,12 @@
 
 //! Random assortment of helpers I didn't know where to put.
 
-use std::alloc::Allocator;
+use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::io::Read;
+use std::io::{self, Read};
 use std::mem::{self, MaybeUninit};
 use std::ops::{Bound, Range, RangeBounds};
 use std::{fmt, ptr, slice, str};
-
-use crate::apperr;
 
 pub const KILO: usize = 1000;
 pub const MEGA: usize = 1000 * 1000;
@@ -52,6 +50,7 @@ pub const COORD_TYPE_SAFE_MAX: CoordType = (1 << (CoordType::BITS / 2 - 1)) - 1;
 
 /// A 2D point. Uses [`CoordType`].
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Point {
     pub x: CoordType,
     pub y: CoordType,
@@ -60,6 +59,10 @@ pub struct Point {
 impl Point {
     pub const MIN: Self = Self { x: CoordType::MIN, y: CoordType::MIN };
     pub const MAX: Self = Self { x: CoordType::MAX, y: CoordType::MAX };
+
+    pub fn as_array(&mut self) -> &mut [CoordType; 2] {
+        unsafe { &mut *(self as *mut Self as *mut [CoordType; 2]) }
+    }
 }
 
 impl PartialOrd<Self> for Point {
@@ -76,12 +79,17 @@ impl Ord for Point {
 
 /// A 2D size. Uses [`CoordType`].
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Size {
     pub width: CoordType,
     pub height: CoordType,
 }
 
 impl Size {
+    pub fn is_empty(&self) -> bool {
+        self.width <= 0 || self.height <= 0
+    }
+
     pub fn as_rect(&self) -> Rect {
         Rect { left: 0, top: 0, right: self.width, bottom: self.height }
     }
@@ -89,6 +97,7 @@ impl Size {
 
 /// A 2D rectangle. Uses [`CoordType`].
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct Rect {
     pub left: CoordType,
     pub top: CoordType,
@@ -150,6 +159,10 @@ impl Rect {
     }
 }
 
+#[inline(always)]
+#[cold]
+pub const fn cold_path() {}
+
 /// [`std::cmp::minmax`] is unstable, as per usual.
 pub fn minmax<T>(v1: T, v2: T) -> [T; 2]
 where
@@ -199,7 +212,7 @@ pub trait ReplaceRange<T: Copy> {
     fn replace_range<R: RangeBounds<usize>>(&mut self, range: R, src: &[T]);
 }
 
-impl<T: Copy, A: Allocator> ReplaceRange<T> for Vec<T, A> {
+impl<T: Copy> ReplaceRange<T> for Vec<T> {
     fn replace_range<R: RangeBounds<usize>>(&mut self, range: R, src: &[T]) {
         let start = match range.start_bound() {
             Bound::Included(&start) => start,
@@ -215,7 +228,7 @@ impl<T: Copy, A: Allocator> ReplaceRange<T> for Vec<T, A> {
     }
 }
 
-fn vec_replace_impl<T: Copy, A: Allocator>(dst: &mut Vec<T, A>, range: Range<usize>, src: &[T]) {
+fn vec_replace_impl<T: Copy>(dst: &mut Vec<T>, range: Range<usize>, src: &[T]) {
     unsafe {
         let dst_len = dst.len();
         let src_len = src.len();
@@ -249,28 +262,34 @@ fn vec_replace_impl<T: Copy, A: Allocator>(dst: &mut Vec<T, A>, range: Range<usi
     }
 }
 
-/// [`Read`] but with [`MaybeUninit<u8>`] buffers.
-pub fn file_read_uninit<T: Read>(
-    file: &mut T,
-    buf: &mut [MaybeUninit<u8>],
-) -> apperr::Result<usize> {
-    unsafe {
-        let buf_slice = slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, buf.len());
-        let n = file.read(buf_slice)?;
-        Ok(n)
-    }
-}
-
 /// Turns a [`&[u8]`] into a [`&[MaybeUninit<T>]`].
 #[inline(always)]
 pub const fn slice_as_uninit_ref<T>(slice: &[T]) -> &[MaybeUninit<T>] {
-    unsafe { slice::from_raw_parts(slice.as_ptr() as *const MaybeUninit<T>, slice.len()) }
+    unsafe { slice::from_raw_parts(slice.as_ptr().cast(), slice.len()) }
 }
 
 /// Turns a [`&mut [T]`] into a [`&mut [MaybeUninit<T>]`].
 #[inline(always)]
 pub const fn slice_as_uninit_mut<T>(slice: &mut [T]) -> &mut [MaybeUninit<T>] {
-    unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut MaybeUninit<T>, slice.len()) }
+    unsafe { slice::from_raw_parts_mut(slice.as_mut_ptr().cast(), slice.len()) }
+}
+
+/// [`Read`] but with [`MaybeUninit<u8>`] buffers.
+pub fn file_read_uninit<T: Read>(file: &mut T, buf: &mut [MaybeUninit<u8>]) -> io::Result<usize> {
+    unsafe {
+        let buf_slice = slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), buf.len());
+        let n = file.read(buf_slice)?;
+        Ok(n)
+    }
+}
+
+/// A stable clone of [`String::from_utf8_lossy_owned`] (`string_from_utf8_lossy_owned`).
+pub fn string_from_utf8_lossy_owned(v: Vec<u8>) -> String {
+    if let Cow::Owned(string) = String::from_utf8_lossy(&v) {
+        string
+    } else {
+        unsafe { String::from_utf8_unchecked(v) }
+    }
 }
 
 /// Helpers for ASCII string comparisons.
