@@ -1007,7 +1007,7 @@ zh-hans = "自动换行"
 zh-hant = "自動換行"
 
 [ViewVirtualSpace]
-en = "Enable Virtual Space"
+en = "Virtual Space"
 
 [ViewGoToFile]
 en = "Go to File…"

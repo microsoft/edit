@@ -311,6 +311,9 @@ pub struct TextBuffer {
 
     wants_cursor_visibility: bool,
     virtual_space_enabled: bool,
+    /// Number of columns the cursor is placed past the end of its line.
+    /// Only ever non-zero if virtual space is enabled and word wrap is disabled.
+    cursor_virtual_off: CoordType,
 }
 
 impl TextBuffer {
@@ -363,6 +366,7 @@ impl TextBuffer {
 
             wants_cursor_visibility: false,
             virtual_space_enabled: false,
+            cursor_virtual_off: 0,
         })
     }
 
@@ -474,16 +478,18 @@ impl TextBuffer {
         self.overtype = overtype;
     }
 
-    /// Whether virtual space is enabled.
+    /// Whether the cursor may be placed past the end of a line.
     pub fn is_virtual_space_enabled(&self) -> bool {
         self.virtual_space_enabled
     }
 
-    /// Enable or disable virtual space.
+    /// Allows placing the cursor past the end of a line. Has no effect while word wrap is enabled.
     pub fn set_virtual_space_enabled(&mut self, enabled: bool) {
         self.virtual_space_enabled = enabled;
-        // If disabling, we should probably snap cursor back to valid range?
-        // But for now let's just keep it simple. If user moves, it will snap.
+        if !enabled && self.cursor_virtual_off > 0 {
+            self.cursor_virtual_off = 0;
+            self.make_cursor_visible();
+        }
     }
 
     /// Gets the byte offset of the cursor.
@@ -501,9 +507,7 @@ impl TextBuffer {
     /// the position in laid out rows and columns.
     pub fn cursor_visual_pos(&self) -> Point {
         let mut pos = self.cursor.visual_pos;
-        if self.virtual_space_enabled {
-            pos.x += self.cursor.virtual_off;
-        }
+        pos.x += self.cursor_virtual_off;
         pos
     }
 
@@ -558,6 +562,7 @@ impl TextBuffer {
     pub fn set_word_wrap(&mut self, enabled: bool) {
         if self.word_wrap_enabled != enabled {
             self.word_wrap_enabled = enabled;
+            self.cursor_virtual_off = 0;
             self.width = 0; // Force a reflow.
             self.make_cursor_visible();
         }
@@ -624,6 +629,24 @@ impl TextBuffer {
     /// Sets whether tabs or spaces are used for indentation.
     pub fn set_indent_with_tabs(&mut self, indent_with_tabs: bool) {
         self.indent_with_tabs = indent_with_tabs;
+    }
+
+    fn append_indent<'a>(
+        &self,
+        arena: &'a Arena,
+        out: &mut BString<'a>,
+        column: CoordType,
+        target: CoordType,
+    ) {
+        let mut spaces = target - column;
+        if self.indent_with_tabs {
+            let tabs = target / self.tab_size - column / self.tab_size;
+            if tabs > 0 {
+                out.push_repeat(arena, '\t', tabs as usize);
+                spaces = target % self.tab_size;
+            }
+        }
+        out.push_repeat(arena, ' ', spaces as usize);
     }
 
     /// Sets whether the line the cursor is on should be highlighted.
@@ -716,6 +739,7 @@ impl TextBuffer {
         self.undo_barrier();
         self.cursor = Default::default();
         self.newline_normalization = None;
+        self.cursor_virtual_off = 0;
         self.set_selection(None);
         self.mark_as_clean();
         self.reflow();
@@ -1709,15 +1733,7 @@ impl TextBuffer {
             }
         }
 
-        let mut cursor = self.measurement_config().with_cursor(cursor).goto_visual(pos);
-
-    if self.virtual_space_enabled && pos.y == cursor.visual_pos.y && pos.x > cursor.visual_pos.x {
-        cursor.virtual_off = pos.x - cursor.visual_pos.x;
-    } else {
-        cursor.virtual_off = 0;
-    }
-
-    cursor
+        self.measurement_config().with_cursor(cursor).goto_visual(pos)
     }
 
     fn cursor_move_delta_internal(
@@ -1732,25 +1748,11 @@ impl TextBuffer {
 
         let sign = if delta > 0 { 1 } else { -1 };
 
-    match granularity {
-        CursorMovement::Grapheme => {
-            if self.virtual_space_enabled && cursor.virtual_off > 0 {
-                if delta > 0 {
-                    cursor.virtual_off = cursor.virtual_off.saturating_add(delta);
-                    return cursor;
-                } else {
-                    let remove = (-delta).min(cursor.virtual_off);
-                    cursor.virtual_off -= remove;
-                    delta += remove;
-                    if delta == 0 {
-                        return cursor;
-                    }
-                }
-            }
+        match granularity {
+            CursorMovement::Grapheme => {
+                let start_x = if delta > 0 { 0 } else { CoordType::MAX };
 
-            let start_x = if delta > 0 { 0 } else { CoordType::MAX };
-
-            loop {
+                loop {
                     let target_x = cursor.logical_pos.x + delta;
 
                     cursor = self.cursor_move_to_logical_internal(
@@ -1816,12 +1818,37 @@ impl TextBuffer {
     }
 
     /// Moves the cursor to the given visual position.
+    /// If virtual space is enabled, `pos` may lie past the end of the line.
+    /// `CoordType::MAX` as the X coordinate always means "end of line".
     pub fn cursor_move_to_visual(&mut self, pos: Point) {
-        unsafe { self.set_cursor(self.cursor_move_to_visual_internal(self.cursor, pos)) }
+        let cursor = self.cursor_move_to_visual_internal(self.cursor, pos);
+        unsafe { self.set_cursor(cursor) };
+
+        if self.virtual_space_enabled
+            && !self.word_wrap_enabled
+            && self.word_wrap_column <= 0
+            && pos.x != CoordType::MAX
+            && pos.y == cursor.visual_pos.y
+            && pos.x > cursor.visual_pos.x
+            && matches!(self.read_forward(cursor.offset).first(), None | Some(b'\r' | b'\n'))
+        {
+            self.cursor_virtual_off = pos.x - cursor.visual_pos.x;
+        }
     }
 
     /// Moves the cursor by the given delta.
-    pub fn cursor_move_delta(&mut self, granularity: CursorMovement, delta: CoordType) {
+    pub fn cursor_move_delta(&mut self, granularity: CursorMovement, mut delta: CoordType) {
+        if self.cursor_virtual_off > 0 && matches!(granularity, CursorMovement::Grapheme) {
+            let off = self.cursor_virtual_off.saturating_add(delta);
+            if off >= 0 {
+                self.cursor_virtual_off = off.min(CoordType::MAX - self.cursor.visual_pos.x);
+                self.undo_barrier();
+                self.set_selection(None);
+                return;
+            }
+            delta = off;
+        }
+
         unsafe { self.set_cursor(self.cursor_move_delta_internal(self.cursor, granularity, delta)) }
     }
 
@@ -1860,6 +1887,7 @@ impl TextBuffer {
         debug_assert!(cursor.visual_pos.y >= 0);
         debug_assert!(cursor.visual_pos.y <= self.stats.visual_lines);
         self.cursor = cursor;
+        self.cursor_virtual_off = 0;
     }
 
     /// Extracts a rectangular region of the text buffer and writes it to the framebuffer.
@@ -2136,18 +2164,13 @@ impl TextBuffer {
         }
 
         if focused {
-            let mut x = self.cursor.visual_pos.x;
-            let mut y = self.cursor.visual_pos.y;
+            let Point { mut x, mut y } = self.cursor_visual_pos();
 
             if self.word_wrap_column > 0 && x >= self.word_wrap_column {
                 // The line the cursor is on wraps exactly on the word wrap column which
                 // means the cursor is invisible. We need to move it to the next line.
                 x = 0;
                 y += 1;
-            }
-
-            if self.virtual_space_enabled {
-                x += self.cursor.virtual_off;
             }
 
             // Move the cursor into screen space.
@@ -2364,6 +2387,7 @@ impl TextBuffer {
 
         let pos = self.cursor_logical_pos();
         let at = if clipboard.is_line_copy() {
+            self.cursor_virtual_off = 0;
             self.goto_line_start(self.cursor, pos.y)
         } else {
             self.cursor
@@ -2388,17 +2412,7 @@ impl TextBuffer {
         self.write(text, self.cursor, true);
     }
 
-    fn write(&mut self, text: &[u8], mut at: Cursor, raw: bool) {
-        if self.virtual_space_enabled && at.virtual_off > 0 {
-            let mut new_text = Vec::with_capacity(at.virtual_off as usize + text.len());
-            for _ in 0..at.virtual_off {
-                new_text.push(b' ');
-            }
-            new_text.extend_from_slice(text);
-            at.virtual_off = 0;
-            return self.write(&new_text, at, raw);
-        }
-
+    fn write(&mut self, text: &[u8], at: Cursor, raw: bool) {
         let mut edit_begun = false;
 
         // If we have an active selection, writing an empty `text`
@@ -2420,13 +2434,25 @@ impl TextBuffer {
             return;
         }
 
-        if !edit_begun {
-            self.edit_begin(HistoryType::Write, at);
-        }
-
         let mut offset = 0;
         let scratch = scratch_arena(None);
         let mut newline_buffer = BString::empty();
+
+        if !edit_begun {
+            let virtual_off = self.cursor_virtual_off;
+            self.edit_begin(HistoryType::Write, at);
+
+            // Don't leave trailing whitespace when pressing Enter in virtual space.
+            if virtual_off > 0 && !matches!(text[0], b'\r' | b'\n') {
+                self.append_indent(
+                    &scratch,
+                    &mut newline_buffer,
+                    at.column,
+                    at.column + virtual_off,
+                );
+                self.edit_write(newline_buffer.as_bytes());
+            }
+        }
 
         loop {
             // Can't use `unicode::newlines_forward` because bracketed paste uses CR instead of LF/CRLF.
@@ -2503,16 +2529,7 @@ impl TextBuffer {
                     off += chunk.len();
                 }
 
-                // If tabs are enabled, add as many tabs as we can.
-                if self.indent_with_tabs {
-                    let tab_count = newline_indentation / self.tab_size;
-                    newline_buffer.push_repeat(&*scratch, '\t', tab_count as usize);
-                    newline_indentation -= tab_count * self.tab_size;
-                }
-
-                // If tabs are disabled, or if the indentation wasn't a multiple of the tab size,
-                // add spaces to make up the difference.
-                newline_buffer.push_repeat(&*scratch, ' ', newline_indentation as usize);
+                self.append_indent(&scratch, &mut newline_buffer, 0, newline_indentation);
             }
 
             self.edit_write(newline_buffer.as_bytes());
@@ -2555,29 +2572,28 @@ impl TextBuffer {
         self.edit_end();
     }
 
-    /// Deletes 1 grapheme cluster from the buffer.
-    /// `cursor_movements` is expected to be -1 for backspace and 1 for delete.
-    /// If there's a current selection, it will be deleted and `cursor_movements` ignored.
-    /// The selection is cleared after the call.
-    /// Deletes characters from the buffer based on a delta from the cursor.
-    pub fn delete(&mut self, granularity: CursorMovement, delta: CoordType) {
+    /// Deletes the selection, or `delta` graphemes or words relative to the cursor.
+    /// Negative deltas delete backwards.
+    pub fn delete(&mut self, granularity: CursorMovement, mut delta: CoordType) {
         if delta == 0 {
             return;
-        }
-
-        if self.virtual_space_enabled && delta < 0 && self.cursor.virtual_off > 0 && !self.has_selection() {
-            let remove = (-delta).min(self.cursor.virtual_off);
-            self.cursor.virtual_off -= remove;
-            let remaining = delta + remove;
-            if remaining == 0 {
-                return;
-            }
-            return self.delete(granularity, remaining);
         }
 
         let (beg, end) = match self.selection_range_internal(false) {
             Some(r) => r,
             None => {
+                if delta < 0 && self.cursor_virtual_off > 0 {
+                    delta += match granularity {
+                        CursorMovement::Grapheme => self.cursor_virtual_off,
+                        CursorMovement::Word => 1,
+                    };
+                    self.cursor_virtual_off = delta.max(0);
+                    self.undo_barrier();
+                    if delta >= 0 {
+                        return;
+                    }
+                }
+
                 if (delta < 0 && self.cursor.offset == 0)
                     || (delta > 0 && self.cursor.offset >= self.text_length())
                 {
@@ -3308,6 +3324,7 @@ impl TextBuffer {
                     entry.cursor_before = self.cursor.logical_pos;
                     // Can't use `set_cursor_internal` here, because we haven't updated the line stats yet.
                     self.cursor = cursor_before;
+                    self.cursor_virtual_off = 0;
 
                     true
                 }
@@ -3557,6 +3574,41 @@ mod tests {
             buf
         }
         innert(text.as_ref())
+    }
+
+    #[test]
+    fn test_virtual_space_write() {
+        for (tabs, x, expected) in [(false, 5, "ab   !"), (true, 3, "ab !"), (true, 9, "ab\t\t !")]
+        {
+            let mut tb = prep_buffer("ab");
+            tb.set_indent_with_tabs(tabs);
+            tb.set_virtual_space_enabled(true);
+            tb.cursor_move_to_visual(Point { x, y: 0 });
+            tb.write_raw(b"");
+            tb.write_canon(b"!");
+            assert_eq!(buffer_stored_bytes(&tb), expected.as_bytes());
+            assert_eq!(tb.cursor_visual_pos().x, x + 1);
+            tb.undo();
+            assert_eq!(buffer_stored_bytes(&tb), b"ab");
+        }
+    }
+
+    #[test]
+    fn test_virtual_space_navigation() {
+        let mut tb = prep_buffer("\tab\n");
+        tb.set_virtual_space_enabled(true);
+        tb.cursor_move_to_visual(Point { x: 2, y: 0 });
+        assert_eq!(tb.cursor_visual_pos().x, 0);
+        tb.cursor_move_to_visual(Point { x: CoordType::MAX, y: 0 });
+        assert_eq!(tb.cursor_visual_pos().x, 6);
+        tb.cursor_move_to_visual(Point { x: 9, y: 0 });
+        tb.delete(CursorMovement::Grapheme, -2);
+        assert_eq!(tb.cursor_visual_pos().x, 7);
+        tb.delete(CursorMovement::Grapheme, -2);
+        assert_eq!(tb.cursor_visual_pos().x, 5);
+        tb.cursor_move_to_visual(Point { x: 9, y: 0 });
+        tb.set_word_wrap(true);
+        assert_eq!(tb.cursor_visual_pos().x, 5);
     }
 
     fn buffer_stored_bytes(buf: &TextBuffer) -> Vec<u8> {
