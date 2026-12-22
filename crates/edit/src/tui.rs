@@ -145,10 +145,11 @@
 
 #[cfg(debug_assertions)]
 use std::collections::HashSet;
+use std::rc::Rc;
 use std::{io, iter, mem, ptr, time};
 
 use crate::arena::{Arena, arena_format, arena_write_fmt, scratch_arena};
-use crate::buffer::{CursorMovement, MoveLineDirection, RcTextBuffer, TextBuffer, TextBufferCell};
+use crate::buffer::{CursorMovement, MoveLineDirection, RcTextBuffer, TextBuffer};
 use crate::cell::*;
 use crate::clipboard::Clipboard;
 use crate::collections::{BString, BVec};
@@ -169,12 +170,30 @@ type Input<'input> = input::Input<'input>;
 type InputKey = input::InputKey;
 type InputMouseState = input::InputMouseState;
 
-/// Since [`TextBuffer`] creation and management is expensive,
-/// we cache instances of them for reuse between frames.
-/// This is used for [`Context::editline()`].
+/// A text buffer and the viewport used to display it.
+pub struct TextBufferView {
+    pub buffer: RcTextBuffer,
+    state: SemiRefCell<TextareaState>,
+}
+
+pub type RcTextBufferView = Rc<TextBufferView>;
+
+impl TextBufferView {
+    pub fn new_rc(buffer: RcTextBuffer) -> RcTextBufferView {
+        Rc::new(Self { buffer, state: Default::default() })
+    }
+}
+
+#[derive(Default)]
+struct TextareaState {
+    scroll_offset: Point,
+    scroll_offset_x_max: CoordType,
+    preferred_column: CoordType,
+}
+
 struct CachedTextBuffer {
     node_id: u64,
-    editor: RcTextBuffer,
+    view: RcTextBufferView,
     seen: bool,
 }
 
@@ -182,7 +201,7 @@ struct CachedTextBuffer {
 /// do almost the same thing, this abstracts over the two.
 enum TextBufferPayload<'a> {
     Editline(&'a mut dyn WriteableDocument),
-    Textarea(RcTextBuffer),
+    Textarea(RcTextBufferView),
 }
 
 /// In order for the TUI to show the correct Ctrl/Alt/Shift
@@ -800,7 +819,7 @@ impl Tui {
         }
 
         // Remove cached text editors that are no longer in use.
-        self.cached_text_buffers.retain(|c| c.seen);
+        self.cached_text_buffers.retain_mut(|c| mem::take(&mut c.seen));
 
         for root in Tree::iterate_siblings(Some(self.prev_tree.root_first)) {
             let mut root = root.borrow_mut();
@@ -1021,7 +1040,8 @@ impl Tui {
                 content.overflow,
             ),
             NodeContent::Textarea(tc) => {
-                let mut tb = tc.buffer.borrow_mut();
+                let mut tb = tc.view.buffer.borrow_mut();
+                let mut state = tc.view.state.borrow_mut();
                 let mut destination = Rect {
                     left: inner_clipped.left,
                     top: inner_clipped.top,
@@ -1035,9 +1055,9 @@ impl Tui {
                 }
 
                 if let Some(res) =
-                    tb.render(tc.scroll_offset, destination, tc.has_focus, &mut self.framebuffer)
+                    tb.render(state.scroll_offset, destination, tc.has_focus, &mut self.framebuffer)
                 {
-                    tc.scroll_offset_x_max = res.visual_pos_x_max;
+                    state.scroll_offset_x_max = res.visual_pos_x_max;
                 }
 
                 if !tc.single_line {
@@ -1051,7 +1071,7 @@ impl Tui {
                     tc.thumb_height = self.framebuffer.draw_scrollbar(
                         inner_clipped,
                         track,
-                        tc.scroll_offset.y,
+                        state.scroll_offset.y,
                         tb.visual_line_count() + inner.height() - 1,
                     );
                 }
@@ -1264,7 +1284,7 @@ impl Tui {
                         );
                     }
                     NodeContent::Textarea(content) => {
-                        let tb = content.buffer.borrow();
+                        let tb = content.view.buffer.borrow();
                         let tb = &*tb;
                         result.push_repeat(arena, ' ', depth * 2);
                         arena_write_fmt!(arena, result, "  textarea:     {tb:p}\r\n");
@@ -2137,11 +2157,15 @@ impl<'a> Context<'a, '_> {
     }
 
     /// Creates a text area.
-    pub fn textarea(&mut self, classname: &'static str, tb: RcTextBuffer) {
-        self.textarea_internal(classname, TextBufferPayload::Textarea(tb));
+    pub fn textarea(&mut self, classname: &'static str, view: RcTextBufferView) {
+        self.textarea_internal(classname, TextBufferPayload::Textarea(view));
     }
 
-    fn textarea_internal(&mut self, classname: &'static str, payload: TextBufferPayload) -> bool {
+    fn textarea_internal(
+        &mut self,
+        classname: &'static str,
+        mut payload: TextBufferPayload,
+    ) -> bool {
         self.block_begin(classname);
         self.block_end();
 
@@ -2152,24 +2176,26 @@ impl<'a> Context<'a, '_> {
             TextBufferPayload::Textarea(_) => false,
         };
 
-        let buffer = {
+        let view = {
             let buffers = &mut self.tui.cached_text_buffers;
 
             let cached = match buffers.iter_mut().find(|t| t.node_id == node.id) {
                 Some(cached) => {
-                    if let TextBufferPayload::Textarea(tb) = &payload {
-                        cached.editor = tb.clone();
-                    };
+                    if let TextBufferPayload::Textarea(view) = &mut payload {
+                        // Keep the previous view alive until we're done reading the previous node.
+                        mem::swap(&mut cached.view, view);
+                    }
                     cached.seen = true;
                     cached
                 }
                 None => {
-                    // If the node is not in the cache, we need to create a new one.
                     buffers.push(CachedTextBuffer {
                         node_id: node.id,
-                        editor: match &payload {
-                            TextBufferPayload::Editline(_) => TextBuffer::new_rc(true).unwrap(),
-                            TextBufferPayload::Textarea(tb) => tb.clone(),
+                        view: match &payload {
+                            TextBufferPayload::Editline(_) => {
+                                TextBufferView::new_rc(TextBuffer::new_rc(true).unwrap())
+                            }
+                            TextBufferPayload::Textarea(view) => view.clone(),
                         },
                         seen: true,
                     });
@@ -2180,37 +2206,30 @@ impl<'a> Context<'a, '_> {
             // SAFETY: *Assuming* that there are no duplicate node IDs in the tree that
             // would cause this cache slot to be overwritten, then this operation is safe.
             // The text buffer cache will keep the buffer alive for us long enough.
-            unsafe { mem::transmute(&*cached.editor) }
+            unsafe { mem::transmute(&*cached.view) }
         };
 
-        node.content = NodeContent::Textarea(TextareaContent {
-            buffer,
-            scroll_offset: Default::default(),
+        let mut content = TextareaContent {
+            view,
             scroll_offset_y_drag_start: CoordType::MIN,
-            scroll_offset_x_max: 0,
             thumb_height: 0,
-            preferred_column: 0,
             single_line,
             has_focus: self.tui.is_node_focused(node.id),
-        });
-
-        let content = match node.content {
-            NodeContent::Textarea(ref mut content) => content,
-            _ => unreachable!(),
         };
 
+        let mut tb = view.buffer.borrow_mut();
+        let mut state = view.state.borrow_mut();
         if let TextBufferPayload::Editline(text) = &payload {
-            content.buffer.borrow_mut().copy_from_str(*text);
+            tb.copy_from_str(*text);
         }
 
         if let Some(node_prev) = self.tui.prev_node_map.get(node.id) {
             let node_prev = node_prev.borrow();
             if let NodeContent::Textarea(content_prev) = &node_prev.content {
-                content.scroll_offset = content_prev.scroll_offset;
-                content.scroll_offset_y_drag_start = content_prev.scroll_offset_y_drag_start;
-                content.scroll_offset_x_max = content_prev.scroll_offset_x_max;
-                content.thumb_height = content_prev.thumb_height;
-                content.preferred_column = content_prev.preferred_column;
+                if ptr::eq(view, content_prev.view) {
+                    content.scroll_offset_y_drag_start = content_prev.scroll_offset_y_drag_start;
+                    content.thumb_height = content_prev.thumb_height;
+                }
 
                 let mut text_width = node_prev.inner.width();
                 if !single_line {
@@ -2218,33 +2237,24 @@ impl<'a> Context<'a, '_> {
                     text_width -= 1;
                 }
 
-                let mut make_cursor_visible;
-                {
-                    let mut tb = content.buffer.borrow_mut();
-                    make_cursor_visible = tb.take_cursor_visibility_request();
-                    make_cursor_visible |= tb.set_width(text_width);
-                }
-
-                make_cursor_visible |= self.textarea_handle_input(content, &node_prev, single_line);
-
+                let mut make_cursor_visible = tb.take_cursor_visibility_request();
+                make_cursor_visible |= tb.set_width(text_width);
+                make_cursor_visible |=
+                    self.textarea_handle_input(&mut content, &node_prev, &mut tb, &mut state);
                 if make_cursor_visible {
-                    self.textarea_make_cursor_visible(content, &node_prev);
+                    self.textarea_make_cursor_visible(&mut state, &node_prev, &tb);
                 }
             } else {
                 debug_assert!(false);
             }
         }
 
-        let dirty;
-        {
-            let mut tb = content.buffer.borrow_mut();
-            dirty = tb.is_dirty();
-            if dirty && let TextBufferPayload::Editline(text) = payload {
-                tb.save_as_string(text);
-            }
+        let dirty = tb.is_dirty();
+        if dirty && let TextBufferPayload::Editline(text) = payload {
+            tb.save_as_string(text);
         }
 
-        self.textarea_adjust_scroll_offset(content);
+        self.textarea_adjust_scroll_offset(&mut state, &tb);
 
         if single_line {
             node.attributes.fg = self.indexed(IndexedColor::Foreground);
@@ -2255,8 +2265,9 @@ impl<'a> Context<'a, '_> {
             }
         }
 
+        node.content = NodeContent::Textarea(content);
         node.attributes.focusable = true;
-        node.intrinsic_size.height = content.buffer.borrow().visual_line_count();
+        node.intrinsic_size.height = tb.visual_line_count();
         node.intrinsic_size_set = true;
 
         dirty
@@ -2264,16 +2275,16 @@ impl<'a> Context<'a, '_> {
 
     fn textarea_handle_input(
         &mut self,
-        tc: &mut TextareaContent,
+        content: &mut TextareaContent,
         node_prev: &Node,
-        single_line: bool,
+        tb: &mut TextBuffer,
+        tc: &mut TextareaState,
     ) -> bool {
         if self.input_consumed {
             return false;
         }
 
-        let mut tb = tc.buffer.borrow_mut();
-        let tb = &mut *tb;
+        let single_line = content.single_line;
         let mut make_cursor_visible = false;
         let mut change_preferred_column = false;
 
@@ -2395,10 +2406,10 @@ impl<'a> Context<'a, '_> {
                 }
             } else if track_rect.contains(self.tui.mouse_down_position) {
                 if self.tui.mouse_state == InputMouseState::Release {
-                    tc.scroll_offset_y_drag_start = CoordType::MIN;
+                    content.scroll_offset_y_drag_start = CoordType::MIN;
                 } else if self.tui.mouse_is_drag {
-                    if tc.scroll_offset_y_drag_start == CoordType::MIN {
-                        tc.scroll_offset_y_drag_start = tc.scroll_offset.y;
+                    if content.scroll_offset_y_drag_start == CoordType::MIN {
+                        content.scroll_offset_y_drag_start = tc.scroll_offset.y;
                     }
 
                     // The textarea supports 1 height worth of "scrolling beyond the end".
@@ -2406,9 +2417,9 @@ impl<'a> Context<'a, '_> {
                     let scrollable_height = tb.visual_line_count() - 1;
 
                     if scrollable_height > 0 {
-                        let trackable = track_rect.height() - tc.thumb_height;
+                        let trackable = track_rect.height() - content.thumb_height;
                         let delta_y = mouse.y - self.tui.mouse_down_position.y;
-                        tc.scroll_offset.y = tc.scroll_offset_y_drag_start
+                        tc.scroll_offset.y = content.scroll_offset_y_drag_start
                             + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
                                 as CoordType;
                     }
@@ -2419,7 +2430,7 @@ impl<'a> Context<'a, '_> {
             return make_cursor_visible;
         }
 
-        if !tc.has_focus {
+        if !content.has_focus {
             return false;
         }
 
@@ -2827,8 +2838,12 @@ impl<'a> Context<'a, '_> {
         make_cursor_visible
     }
 
-    fn textarea_make_cursor_visible(&self, tc: &mut TextareaContent, node_prev: &Node) {
-        let tb = tc.buffer.borrow();
+    fn textarea_make_cursor_visible(
+        &self,
+        tc: &mut TextareaState,
+        node_prev: &Node,
+        tb: &TextBuffer,
+    ) {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
@@ -2848,8 +2863,7 @@ impl<'a> Context<'a, '_> {
         tc.scroll_offset.y = scroll_y;
     }
 
-    fn textarea_adjust_scroll_offset(&self, tc: &mut TextareaContent) {
-        let tb = tc.buffer.borrow();
+    fn textarea_adjust_scroll_offset(&self, tc: &mut TextareaState, tb: &TextBuffer) {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
@@ -3792,14 +3806,11 @@ struct TextContent<'a> {
 
 /// NOTE: Must not contain items that require drop().
 struct TextareaContent<'a> {
-    buffer: &'a TextBufferCell,
+    view: &'a TextBufferView,
 
     // Carries over between frames.
-    scroll_offset: Point,
     scroll_offset_y_drag_start: CoordType,
-    scroll_offset_x_max: CoordType,
     thumb_height: CoordType,
-    preferred_column: CoordType,
 
     single_line: bool,
     has_focus: bool,

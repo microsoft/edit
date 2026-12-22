@@ -24,7 +24,7 @@ pub fn draw_editor(ctx: &mut Context, state: &mut State) {
     };
 
     if let Some(doc) = state.documents.active() {
-        ctx.textarea("textarea", doc.buffer.clone());
+        ctx.textarea("textarea", doc.view.clone());
         ctx.inherit_focus();
     } else {
         ctx.block_begin("empty");
@@ -55,7 +55,7 @@ fn draw_search(ctx: &mut Context, state: &mut State) {
 
         // If the selection is empty, focus the search input field.
         // Otherwise, focus the replace input field, if it exists.
-        if let Some(selection) = doc.buffer.borrow_mut().extract_user_selection(false) {
+        if let Some(selection) = doc.view.buffer.borrow_mut().extract_user_selection(false) {
             state.search_needle = string_from_utf8_lossy_owned(selection);
             focus = state.wants_search.kind;
         }
@@ -172,14 +172,14 @@ pub fn search_execute(ctx: &mut Context, state: &mut State, action: SearchAction
 
     state.search_success = match action {
         SearchAction::Search => {
-            doc.buffer.borrow_mut().find_and_select(&state.search_needle, state.search_options)
+            doc.view.buffer.borrow_mut().find_and_select(&state.search_needle, state.search_options)
         }
-        SearchAction::Replace => doc.buffer.borrow_mut().find_and_replace(
+        SearchAction::Replace => doc.view.buffer.borrow_mut().find_and_replace(
             &state.search_needle,
             state.search_options,
             state.search_replacement.as_bytes(),
         ),
-        SearchAction::ReplaceAll => doc.buffer.borrow_mut().find_and_replace_all(
+        SearchAction::ReplaceAll => doc.view.buffer.borrow_mut().find_and_replace_all(
             &state.search_needle,
             state.search_options,
             state.search_replacement.as_bytes(),
@@ -216,7 +216,7 @@ pub fn draw_handle_wants_close(ctx: &mut Context, state: &mut State) {
         return;
     };
 
-    if !doc.buffer.borrow().is_dirty() {
+    if !doc.view.buffer.borrow().is_dirty() {
         state.documents.remove_active();
         state.wants_close = false;
         ctx.needs_rerender();
@@ -321,7 +321,7 @@ pub fn draw_goto_menu(ctx: &mut Context, state: &mut State) {
             if ctx.consume_shortcut(vk::RETURN) {
                 if let Some(goto) = validate_goto_point(&state.goto_target) {
                     doc.cursor_move_to_goto(goto);
-                    doc.buffer.borrow_mut().make_cursor_visible();
+                    doc.view.buffer.borrow_mut().make_cursor_visible();
                     done = true;
                 } else {
                     state.goto_invalid = true;
