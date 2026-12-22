@@ -386,7 +386,10 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                             }
                         }
                         // xterm encodes F1-F4 with modifiers as CSI 1 ; <modifiers> P-S.
-                        'P'..='S' => {
+                        'P'..='S'
+                            if csi.private_byte == '\0'
+                                && matches!(&csi.params[..csi.param_count], [1, 2..=8]) =>
+                        {
                             let key = vk::F1.value() + csi.final_byte as u32 - 'P' as u32;
                             return Some(Input::Keyboard(
                                 InputKey::new(key) | Self::parse_modifiers(csi),
@@ -622,5 +625,6 @@ mod tests {
         assert_eq!(parse_keys("\x1b[1;2R"), [(kbmod::SHIFT | vk::F3).value()]);
         assert_eq!(parse_keys("\x1b[1;5P"), [(kbmod::CTRL | vk::F1).value()]);
         assert_eq!(parse_keys("\x1b[1;6S"), [(kbmod::CTRL_SHIFT | vk::F4).value()]);
+        assert!(parse_keys("\x1b[24;80R\x1b[?1;2R").is_empty());
     }
 }

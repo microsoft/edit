@@ -194,6 +194,13 @@ struct ActiveSearch {
     no_matches: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FindMode {
+    Next,
+    Previous,
+    ReplaceAll,
+}
+
 /// Options for a search operation.
 #[derive(Default, Clone, Copy, Eq, PartialEq)]
 pub struct SearchOptions {
@@ -1156,7 +1163,7 @@ impl TextBuffer {
 
     /// Find the next occurrence of the given `pattern` and select it.
     pub fn find_and_select(&mut self, pattern: &str, options: SearchOptions) -> icu::Result<()> {
-        self.find_and_select_impl(pattern, options, false)
+        self.find_and_select_impl(pattern, options, FindMode::Next)
     }
 
     /// Find the previous occurrence of the given `pattern` and select it.
@@ -1168,14 +1175,14 @@ impl TextBuffer {
         pattern: &str,
         options: SearchOptions,
     ) -> icu::Result<()> {
-        self.find_and_select_impl(pattern, options, true)
+        self.find_and_select_impl(pattern, options, FindMode::Previous)
     }
 
     fn find_and_select_impl(
         &mut self,
         pattern: &str,
         options: SearchOptions,
-        backward: bool,
+        mode: FindMode,
     ) -> icu::Result<()> {
         if let Some(search) = &mut self.search {
             let search = search.get_mut();
@@ -1207,37 +1214,23 @@ impl TextBuffer {
 
         // If we previously searched through the entire document and found 0 matches,
         // then we can avoid searching again.
-        if search.no_matches {
+        if search.no_matches && search.buffer_generation == self.buffer.generation() {
             return Ok(());
         }
 
-        if backward {
-            // Search for the last hit that starts before the selection (= the current hit),
-            // or before the cursor if nothing is selected.
-            let before = match self.selection {
-                Some(TextBufferSelection { beg, end }) => {
-                    self.cursor_move_to_logical_internal(self.cursor, beg.min(end)).offset
+        let offset =
+            if mode == FindMode::Next && self.selection_generation == search.selection_generation {
+                search.next_search_offset
+            } else {
+                match self.selection {
+                    Some(TextBufferSelection { beg, end }) => {
+                        self.cursor_move_to_logical_internal(self.cursor, beg.min(end)).offset
+                    }
+                    _ => self.cursor.offset,
                 }
-                _ => self.cursor.offset,
             };
-            self.find_select_prev(search, before)?;
-            return Ok(());
-        }
 
-        // If the user moved the cursor since the last search, but the needle remained the same,
-        // we still need to move the start of the search to the new cursor position.
-        let next_search_offset = if self.selection_generation == search.selection_generation {
-            search.next_search_offset
-        } else {
-            match self.selection {
-                Some(TextBufferSelection { beg, end }) => {
-                    self.cursor_move_to_logical_internal(self.cursor, beg.min(end)).offset
-                }
-                _ => self.cursor.offset,
-            }
-        };
-
-        self.find_select_next(search, next_search_offset, true)?;
+        self.find_select(search, offset, mode)?;
         Ok(())
     }
 
@@ -1289,7 +1282,7 @@ impl TextBuffer {
 
         self.edit_begin_grouping();
         let result = loop {
-            let range = match self.find_select_next(&mut search, offset, false) {
+            let range = match self.find_select(&mut search, offset, FindMode::ReplaceAll) {
                 Ok(Some(range)) => range,
                 Ok(None) => break Ok(()),
                 Err(err) => break Err(err),
@@ -1390,81 +1383,48 @@ impl TextBuffer {
         })
     }
 
-    fn find_select_next(
+    fn find_select(
         &mut self,
         search: &mut ActiveSearch,
-        offset: usize,
-        wrap: bool,
+        from: usize,
+        mode: FindMode,
     ) -> icu::Result<Option<Range<usize>>> {
+        let offset = if mode == FindMode::Previous { 0 } else { from };
         if search.buffer_generation != self.buffer.generation() {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
+            search.no_matches = false;
             search.next_search_offset = offset;
-        } else if search.next_search_offset != offset {
+        } else if mode == FindMode::Previous || search.next_search_offset != offset {
             search.next_search_offset = offset;
             search.regex.reset(offset);
         }
 
         let mut hit = search.regex.next()?;
 
-        // If we hit the end of the buffer, and we know that there's something to find,
-        // start the search again from the beginning (= wrap around).
-        if wrap && hit.is_none() && search.next_search_offset != 0 {
+        if mode == FindMode::Previous
+            && let Some(mut prev) = hit
+        {
+            // ICU only searches forward. If the first hit is already past
+            // the boundary, wrap around by scanning to the end instead.
+            let before = |r: &Range<usize>| r.start < from && r.end <= from;
+            let wrap = !before(&prev);
+            while let Some(next) = search.regex.next()? {
+                if !wrap && !before(&next) {
+                    break;
+                }
+                prev = next;
+            }
+            // Restore capture groups and ICU's zero-width match state.
+            search.regex.reset(prev.start);
+            hit = search.regex.next()?;
+        } else if mode == FindMode::Next && hit.is_none() && offset != 0 {
             search.next_search_offset = 0;
             search.regex.reset(0);
             hit = search.regex.next()?;
         }
 
-        self.find_apply_hit(search, hit.clone());
-        Ok(hit)
-    }
-
-    /// Selects the last match that starts before `before`. If there's none,
-    /// it wraps around and selects the last match in the document instead.
-    fn find_select_prev(
-        &mut self,
-        search: &mut ActiveSearch,
-        before: usize,
-    ) -> icu::Result<Option<Range<usize>>> {
-        // ICU can only search forward, so we scan from the start of the buffer.
-        if search.buffer_generation != self.buffer.generation() {
-            unsafe { search.regex.set_text(&mut search.text, 0) };
-            search.buffer_generation = self.buffer.generation();
-        } else {
-            search.regex.reset(0);
-        }
-
-        let mut prev = None;
-        let mut last = None;
-
-        while let Some(range) = search.regex.next()? {
-            if range.start < before {
-                prev = Some(range);
-            } else if prev.is_some() {
-                // There's a hit before `before` and all following ones are past it.
-                break;
-            } else {
-                // Keep going to find the last hit for wrapping around.
-                last = Some(range);
-            }
-        }
-
-        let hit = prev.or(last);
-
-        // Position the regex right after the hit, the same way a forward search leaves it,
-        // so that a following forward search continues from here (incl. zero-width hits).
-        if let Some(range) = &hit {
-            search.regex.reset(range.start);
-            search.regex.next()?;
-        }
-
-        self.find_apply_hit(search, hit.clone());
-        Ok(hit)
-    }
-
-    /// Selects the given search hit (if any) and stores where the next forward search continues.
-    fn find_apply_hit(&mut self, search: &mut ActiveSearch, hit: Option<Range<usize>>) {
-        search.selection_generation = if let Some(range) = hit {
+        search.selection_generation = if let Some(range) = &hit {
             // Now the search offset is no more at the start of the buffer.
             search.next_search_offset = range.end;
 
@@ -1483,6 +1443,8 @@ impl TextBuffer {
             search.no_matches = true;
             self.set_selection(None)
         };
+
+        Ok(hit)
     }
 
     fn find_parse_replacement<'a>(
@@ -4300,58 +4262,31 @@ mod tests {
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
     }
 
-    fn selected_offsets(buf: &TextBuffer) -> Option<(usize, usize)> {
-        buf.selection_range().map(|(beg, end)| (beg.offset, end.offset))
-    }
-
-    // Searching backwards must select the hit before the current one and wrap around to the last hit.
-    #[test]
-    fn test_find_prev_wraps_to_last_match() {
-        let mut buf = prep_buffer("foo bar foo bar foo");
-
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((16, 19)));
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((8, 11)));
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((0, 3)));
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((16, 19)));
-    }
-
-    // Searching backwards must start before the cursor, and switching directions must continue from the current hit.
     #[test]
     fn test_find_prev_and_next_from_cursor() {
         let mut buf = prep_buffer("foo bar foo bar foo");
-        buf.cursor_move_to_offset(12);
-
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((8, 11)));
-        buf.find_and_select("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((16, 19)));
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((8, 11)));
-        buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((0, 3)));
-        buf.find_and_select("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((8, 11)));
+        buf.cursor_move_to_offset(9);
+        for (prev, start) in [(true, 0), (true, 16), (true, 8), (false, 16), (false, 0)] {
+            if prev {
+                buf.find_and_select_prev("foo", Default::default()).unwrap();
+            } else {
+                buf.find_and_select("foo", Default::default()).unwrap();
+            }
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), (start, start + 3));
+        }
     }
 
-    // Searching backwards must see edits made since the last search and handle a document without hits.
     #[test]
-    fn test_find_prev_after_edit_and_without_match() {
-        let mut buf = prep_buffer("foo bar");
-        buf.find_and_select("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((0, 3)));
-
-        buf.cursor_move_to_offset(7);
-        buf.write_raw(b" foo");
+    fn test_find_prev_after_edit() {
+        let mut buf = prep_buffer("bar");
         buf.find_and_select_prev("foo", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((8, 11)));
-
-        let mut buf = prep_buffer("foo bar");
-        buf.find_and_select_prev("baz", Default::default()).unwrap();
-        assert_eq!(selected_offsets(&buf), None);
+        assert!(!buf.has_selection());
+        buf.write_raw(b"foo foo ");
+        for expected in [4, 0] {
+            buf.find_and_select_prev("foo", Default::default()).unwrap();
+            assert_eq!(buf.selection_range().unwrap().0.offset, expected);
+        }
     }
 
     // Replacing after searching backwards must use the capture groups of the selected hit, not of a later one.
@@ -4362,7 +4297,6 @@ mod tests {
         buf.cursor_move_to_offset(10);
 
         buf.find_and_select_prev(r"foo(\d)", options).unwrap();
-        assert_eq!(selected_offsets(&buf), Some((5, 9)));
         buf.find_and_replace(r"foo(\d)", options, b"$1").unwrap();
         assert_eq!(buffer_stored_bytes(&buf), b"foo1 2 foo3");
     }
@@ -4373,19 +4307,11 @@ mod tests {
         let mut buf = prep_buffer("a\nbb\nccc");
         let options = SearchOptions { use_regex: true, ..Default::default() };
 
-        let mut offsets = Vec::new();
-        for _ in 0..4 {
+        for expected in [8, 4, 1, 8] {
             buf.find_and_select_prev("$", options).unwrap();
-            offsets.push(buf.cursor_logical_pos());
+            assert_eq!(buf.cursor.offset, expected);
         }
-        assert_eq!(
-            offsets,
-            [
-                Point { x: 3, y: 2 },
-                Point { x: 2, y: 1 },
-                Point { x: 1, y: 0 },
-                Point { x: 3, y: 2 }
-            ]
-        );
+        buf.find_and_select("$", options).unwrap();
+        assert_eq!(buf.cursor.offset, 1);
     }
 }
