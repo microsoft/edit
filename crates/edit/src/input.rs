@@ -203,6 +203,19 @@ pub mod vk {
     pub const F22: InputKey = InputKey::new(0x85);
     pub const F23: InputKey = InputKey::new(0x86);
     pub const F24: InputKey = InputKey::new(0x87);
+
+    // The trailing comments denote the US layout key.
+    pub const OEM_1: InputKey = InputKey::new(0xBA); // ;
+    pub const OEM_PLUS: InputKey = InputKey::new(0xBB); // =
+    pub const OEM_COMMA: InputKey = InputKey::new(0xBC); // ,
+    pub const OEM_MINUS: InputKey = InputKey::new(0xBD); // -
+    pub const OEM_PERIOD: InputKey = InputKey::new(0xBE); // .
+    pub const OEM_2: InputKey = InputKey::new(0xBF); // /
+    pub const OEM_3: InputKey = InputKey::new(0xC0); // `
+    pub const OEM_4: InputKey = InputKey::new(0xDB); // [
+    pub const OEM_5: InputKey = InputKey::new(0xDC); // \
+    pub const OEM_6: InputKey = InputKey::new(0xDD); // ]
+    pub const OEM_7: InputKey = InputKey::new(0xDE); // '
 }
 
 /// Keyboard modifiers.
@@ -219,13 +232,6 @@ pub mod kbmod {
     pub const CTRL_SHIFT: InputKeyMod = InputKeyMod::new(0x05000000);
     pub const ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x06000000);
     pub const CTRL_ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x07000000);
-    pub const SUPER_CTRL: InputKeyMod = InputKeyMod::new(0x09000000);
-    pub const SUPER_ALT: InputKeyMod = InputKeyMod::new(0x0A000000);
-    pub const SUPER_CTRL_ALT: InputKeyMod = InputKeyMod::new(0x0B000000);
-    pub const SUPER_SHIFT: InputKeyMod = InputKeyMod::new(0x0C000000);
-    pub const SUPER_CTRL_SHIFT: InputKeyMod = InputKeyMod::new(0x0D000000);
-    pub const SUPER_ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x0E000000);
-    pub const SUPER_CTRL_ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x0F000000);
 }
 
 /// Mouse input state. Up/Down, Left/Right, etc.
@@ -326,7 +332,7 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                 return self.parse_x10_mouse_coordinates();
             }
 
-            const KEYPAD_LUT: [u8; 8] = [
+            const KEYPAD_LUT: [u8; 19] = [
                 vk::UP.value() as u8,    // A
                 vk::DOWN.value() as u8,  // B
                 vk::RIGHT.value() as u8, // C
@@ -335,6 +341,17 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                 vk::END.value() as u8,   // F
                 0,                       // G
                 vk::HOME.value() as u8,  // H
+                0,                       // I
+                0,                       // J
+                0,                       // K
+                0,                       // L
+                0,                       // M
+                0,                       // N
+                0,                       // O
+                vk::F1.value() as u8,    // P
+                vk::F2.value() as u8,    // Q
+                vk::F3.value() as u8,    // R
+                vk::F4.value() as u8,    // S
             ];
 
             match self.stream.next()? {
@@ -371,22 +388,18 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                         _ => {}
                     }
                 }
-                vt::Token::SS3(ch) => match ch {
-                    'A'..='H' => {
+                vt::Token::SS3(ch) => {
+                    if let 'A'..='S' = ch {
                         let vk = KEYPAD_LUT[ch as usize - 'A' as usize];
                         if vk != 0 {
                             return Some(Input::Keyboard(InputKey::new(vk as u32)));
                         }
                     }
-                    'P'..='S' => {
-                        let key = vk::F1.value() + ch as u32 - 'P' as u32;
-                        return Some(Input::Keyboard(InputKey::new(key)));
-                    }
-                    _ => {}
-                },
+                }
                 vt::Token::Csi(csi) => {
                     match csi.final_byte {
-                        'A'..='H' => {
+                        // NOTE: CSI R is ambiguous with CPR, but we only request a CPR during startup.
+                        'A'..='H' | 'P'..='S' => {
                             let vk = KEYPAD_LUT[csi.final_byte as usize - 'A' as usize];
                             if vk != 0 {
                                 return Some(Input::Keyboard(
@@ -404,14 +417,14 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                                 vk::END.value() as u8,    // 4
                                 vk::PRIOR.value() as u8,  // 5
                                 vk::NEXT.value() as u8,   // 6
+                                vk::HOME.value() as u8,   // 7
+                                vk::END.value() as u8,    // 8
                                 0,
                                 0,
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
-                                0,
+                                vk::F1.value() as u8, // 11
+                                vk::F2.value() as u8, // 12
+                                vk::F3.value() as u8, // 13
+                                vk::F4.value() as u8, // 14
                                 vk::F5.value() as u8, // 15
                                 0,
                                 vk::F6.value() as u8,  // 17
@@ -457,72 +470,13 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                         'M' if csi.param_count == 0 => {
                             self.parser.x10_mouse_want = true;
                         }
-                        'u' => {
-                            // Kitty keyboard events
-                            let key = match csi.params[0] {
-                                97 ..= 122 => Some(InputKey::new(csi.params[0] as u32 & !0x20)), // Shift a-z to A-Z
-                                127 => Some(vk::BACK),
-
-                                // F13-F24
-                                57376 => Some(vk::F13),
-                                57377 => Some(vk::F14),
-                                57378 => Some(vk::F15),
-                                57379 => Some(vk::F16),
-                                57380 => Some(vk::F17),
-                                57381 => Some(vk::F18),
-                                57382 => Some(vk::F19),
-                                57383 => Some(vk::F20),
-                                57384 => Some(vk::F21),
-                                57385 => Some(vk::F22),
-                                57386 => Some(vk::F23),
-                                57387 => Some(vk::F24),
-
-                                // Number pad keys
-                                57399 => Some(vk::NUMPAD0),
-                                57400 => Some(vk::NUMPAD1),
-                                57401 => Some(vk::NUMPAD2),
-                                57402 => Some(vk::NUMPAD3),
-                                57403 => Some(vk::NUMPAD4),
-                                57404 => Some(vk::NUMPAD5),
-                                57405 => Some(vk::NUMPAD6),
-                                57406 => Some(vk::NUMPAD7),
-                                57407 => Some(vk::NUMPAD8),
-                                57408 => Some(vk::NUMPAD9),
-                                57409 => Some(vk::DECIMAL),
-                                57410 => Some(vk::DIVIDE),
-                                57411 => Some(vk::MULTIPLY),
-                                57412 => Some(vk::SUBTRACT),
-                                57413 => Some(vk::ADD),
-                                57414 => Some(vk::RETURN),
-                                57415 => Some(InputKey::new('=' as u32)),
-                                57416 => Some(vk::SEPARATOR),
-                                57417 => Some(vk::LEFT),
-                                57418 => Some(vk::RIGHT),
-                                57419 => Some(vk::UP),
-                                57420 => Some(vk::DOWN),
-                                57421 => Some(vk::PRIOR),
-                                57422 => Some(vk::NEXT),
-                                57423 => Some(vk::HOME),
-                                57424 => Some(vk::END),
-                                57425 => Some(vk::INSERT),
-                                57426 => Some(vk::DELETE),
-                                57363 => Some(vk::APPS), // Menu
-
-                                // Keys to Ignore
-                                57358 => None, // Caps Lock
-                                57359 => None, // Scroll Lock
-                                57360 => None, // Num Lock
-                                57361 => None, // Print Screen
-                                57362 => None, // Pause
-                                57388 ..= 57398 => None, // F25-F35
-                                57428 ..= 57440 => None, // Media and Volume
-                                57441 ..= 57454 => None, // Left/Right Modifiers
-
-                                _ => Some(InputKey::new(csi.params[0] as u32)),
-                            }?;
-                            return Some(Input::Keyboard(
-                                key | Self::parse_modifiers(csi),
-                            ));
+                        'u' if csi.private_byte == '\0' => {
+                            let key = Self::parse_kitty_key(csi.params[0]);
+                            if key != 0 {
+                                return Some(Input::Keyboard(
+                                    InputKey::new(key) | Self::parse_modifiers(csi),
+                                ));
+                            }
                         }
                         _ => {}
                     }
@@ -601,6 +555,109 @@ impl<'input> Stream<'_, '_, 'input> {
         Self::parse_xterm_mouse(&[b, x, y], 'M')
     }
 
+    /// Maps the key code of a Kitty keyboard protocol `CSI code ; modifiers u` sequence to a VK code.
+    /// Returns 0 for unsupported keys.
+    fn parse_kitty_key(code: u16) -> u32 {
+        // ASCII key codes are the unshifted (lowercase) key on the active layout.
+        // Most punctuation collides with VK codes (e.g. "." with VK_DELETE), so we map
+        // the US layout punctuation to its VK_OEM_* code. Anything else is ignored.
+        const ASCII_LUT: [u8; 128] = {
+            let mut lut = [0; 128];
+            let mut i = 0;
+            while i < 10 {
+                lut[b'0' as usize + i] = b'0' + i as u8;
+                i += 1;
+            }
+            let mut i = 0;
+            while i < 26 {
+                lut[b'a' as usize + i] = b'A' + i as u8; // Shift a-z to A-Z
+                i += 1;
+            }
+            lut[0x09] = vk::TAB.value() as u8;
+            lut[0x0D] = vk::RETURN.value() as u8;
+            lut[0x1B] = vk::ESCAPE.value() as u8;
+            lut[0x20] = vk::SPACE.value() as u8;
+            lut[0x7F] = vk::BACK.value() as u8;
+            lut[b';' as usize] = vk::OEM_1.value() as u8;
+            lut[b'=' as usize] = vk::OEM_PLUS.value() as u8;
+            lut[b',' as usize] = vk::OEM_COMMA.value() as u8;
+            lut[b'-' as usize] = vk::OEM_MINUS.value() as u8;
+            lut[b'.' as usize] = vk::OEM_PERIOD.value() as u8;
+            lut[b'/' as usize] = vk::OEM_2.value() as u8;
+            lut[b'`' as usize] = vk::OEM_3.value() as u8;
+            lut[b'[' as usize] = vk::OEM_4.value() as u8;
+            lut[b'\\' as usize] = vk::OEM_5.value() as u8;
+            lut[b']' as usize] = vk::OEM_6.value() as u8;
+            lut[b'\'' as usize] = vk::OEM_7.value() as u8;
+            lut
+        };
+        const PUA_LUT_BEG: u16 = 57376;
+        const PUA_LUT: [u8; 51] = [
+            vk::F13.value() as u8, // 57376
+            vk::F14.value() as u8,
+            vk::F15.value() as u8,
+            vk::F16.value() as u8,
+            vk::F17.value() as u8,
+            vk::F18.value() as u8,
+            vk::F19.value() as u8,
+            vk::F20.value() as u8,
+            vk::F21.value() as u8,
+            vk::F22.value() as u8,
+            vk::F23.value() as u8,
+            vk::F24.value() as u8,
+            0, // F25-F35
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            vk::NUMPAD0.value() as u8, // 57399
+            vk::NUMPAD1.value() as u8,
+            vk::NUMPAD2.value() as u8,
+            vk::NUMPAD3.value() as u8,
+            vk::NUMPAD4.value() as u8,
+            vk::NUMPAD5.value() as u8,
+            vk::NUMPAD6.value() as u8,
+            vk::NUMPAD7.value() as u8,
+            vk::NUMPAD8.value() as u8,
+            vk::NUMPAD9.value() as u8,
+            vk::DECIMAL.value() as u8,   // 57409
+            vk::DIVIDE.value() as u8,    // 57410
+            vk::MULTIPLY.value() as u8,  // 57411
+            vk::SUBTRACT.value() as u8,  // 57412
+            vk::ADD.value() as u8,       // 57413
+            vk::RETURN.value() as u8,    // 57414
+            vk::OEM_PLUS.value() as u8,  // 57415 KP_EQUAL
+            vk::SEPARATOR.value() as u8, // 57416
+            vk::LEFT.value() as u8,      // 57417
+            vk::RIGHT.value() as u8,     // 57418
+            vk::UP.value() as u8,        // 57419
+            vk::DOWN.value() as u8,      // 57420
+            vk::PRIOR.value() as u8,     // 57421
+            vk::NEXT.value() as u8,      // 57422
+            vk::HOME.value() as u8,      // 57423
+            vk::END.value() as u8,       // 57424
+            vk::INSERT.value() as u8,    // 57425
+            vk::DELETE.value() as u8,    // 57426
+        ];
+        const PUA_LUT_END: u16 = PUA_LUT_BEG + PUA_LUT.len() as u16;
+
+        match code {
+            0..128 => ASCII_LUT[code as usize] as u32,
+            57363 => vk::APPS.value(),
+            PUA_LUT_BEG..PUA_LUT_END => PUA_LUT[(code - PUA_LUT_BEG) as usize] as u32,
+            // Remaining Private Use Area keys: Caps Lock, media keys, modifier keys, etc.
+            57344..=63743 => 0,
+            // Non-ASCII keys don't collide with any VK codes we use.
+            _ => code as u32,
+        }
+    }
+
     fn parse_modifiers(csi: &vt::Csi) -> InputKeyMod {
         let mut modifiers = kbmod::NONE;
         let p1 = csi.params[1].saturating_sub(1);
@@ -668,5 +725,48 @@ impl<'input> Stream<'_, '_, 'input> {
         mouse.modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
 
         Some(Input::Mouse(mouse))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_keyboard() {
+        let cases: &[(&str, &[InputKey])] = &[
+            // Kitty keyboard protocol
+            ("\x1b[27u", &[vk::ESCAPE]),
+            ("\x1b[97;6u", &[kbmod::CTRL_SHIFT | vk::A]),
+            ("\x1b[127;5u", &[kbmod::CTRL | vk::BACK]),
+            ("\x1b[46;5u", &[kbmod::CTRL | vk::OEM_PERIOD]),
+            ("\x1b[57414u", &[vk::RETURN]),
+            ("\x1b[57363u", &[vk::APPS]),
+            ("\x1b[1089;5u", &[kbmod::CTRL | InputKey::new(1089)]),
+            // Lock modifiers are ignored.
+            ("\x1b[97;69u", &[kbmod::CTRL | vk::A]),
+            // Unsupported keys are skipped without ending the stream.
+            ("\x1b[57358u\x1b[33;5u\x1b[97;5u", &[kbmod::CTRL | vk::A]),
+            // F1-F4 and Home/End in their various encodings.
+            (
+                "\x1bOP\x1b[P\x1b[1;5Q\x1b[13~\x1b[14;2~",
+                &[vk::F1, vk::F1, kbmod::CTRL | vk::F2, vk::F3, kbmod::SHIFT | vk::F4],
+            ),
+            ("\x1b[7~\x1b[8;5~", &[vk::HOME, kbmod::CTRL | vk::END]),
+        ];
+
+        for &(input, expected) in cases {
+            let mut vt_parser = vt::Parser::new();
+            let mut input_parser = Parser::new();
+            let actual: Vec<u32> = input_parser
+                .parse(vt_parser.parse(input))
+                .map(|i| match i {
+                    Input::Keyboard(k) => k.value(),
+                    _ => u32::MAX,
+                })
+                .collect();
+            let expected: Vec<u32> = expected.iter().map(|k| k.value()).collect();
+            assert_eq!(actual, expected, "{input:?}");
+        }
     }
 }
