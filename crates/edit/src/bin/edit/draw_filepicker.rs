@@ -14,6 +14,7 @@ use edit::input::{kbmod, vk};
 use edit::tui::*;
 use edit::{icu, path};
 
+use crate::apperr;
 use crate::localization::*;
 use crate::state::*;
 
@@ -147,7 +148,8 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
                 // -1 for the label (top)
                 // -1 for the label (bottom)
                 // -1 for the editline (bottom)
-                height: height - 3,
+                // -1 for the file picker action buttons
+                height: height - 6,
             },
         );
         ctx.attr_background_rgba(ctx.indexed_alpha(IndexedColor::Black, 1, 4));
@@ -178,6 +180,31 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         }
         ctx.scrollarea_end();
 
+        // Neither action applies to the drive picker on Windows.
+        if !state.file_picker_pending_dir.as_str().is_empty() {
+            ctx.table_begin("actions");
+            ctx.attr_padding(Rect::three(1, 1, 0));
+            ctx.table_set_cell_gap(Size { width: 2, height: 0 });
+            {
+                ctx.table_next_row();
+
+                if ctx.button("new-folder", loc(LocId::NewFolder), ButtonStyle::default()) {
+                    state.file_picker_new_folder = true;
+                }
+
+                if ctx.checkbox(
+                    "hidden",
+                    loc(LocId::ShowHidden),
+                    &mut state.file_picker_show_hidden,
+                ) {
+                    state.file_picker_entries = None;
+                    state.file_picker_autocomplete.clear();
+                    ctx.needs_rerender();
+                }
+            }
+            ctx.table_end();
+        }
+
         if contains_focus
             && (ctx.consume_shortcut(vk::BACK) || ctx.consume_shortcut(kbmod::ALT | vk::UP))
         {
@@ -203,6 +230,31 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         state.wants_exit = false;
         state.wants_close = false;
         done = true;
+    }
+
+    if state.file_picker_new_folder {
+        let mut close = false;
+
+        ctx.modal_begin("new-folder", loc(LocId::NewFolder));
+        {
+            ctx.editline("name", &mut state.file_picker_new_folder_name);
+            ctx.attr_intrinsic_size(Size { width: 40, height: 1 });
+            ctx.steal_focus();
+
+            if ctx.consume_shortcut(vk::RETURN) {
+                match create_new_folder(state) {
+                    Ok(()) => close = true,
+                    Err(err) => error_log_add(ctx, state, err),
+                }
+            }
+        }
+        close |= ctx.modal_end();
+
+        if close {
+            state.file_picker_new_folder = false;
+            state.file_picker_new_folder_name.clear();
+            ctx.needs_rerender();
+        }
     }
 
     if state.file_picker_overwrite_warning.is_some() {
@@ -276,7 +328,25 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         state.file_picker_entries = Default::default();
         state.file_picker_overwrite_warning = Default::default();
         state.file_picker_autocomplete = Default::default();
+        state.file_picker_new_folder = false;
+        state.file_picker_new_folder_name = Default::default();
     }
+}
+
+fn create_new_folder(state: &mut State) -> apperr::Result<()> {
+    if state.file_picker_new_folder_name.is_empty() {
+        return Ok(());
+    }
+
+    let path = state.file_picker_pending_dir.as_path().join(&state.file_picker_new_folder_name);
+    let path = path::normalize(&path);
+    fs::create_dir_all(&path)?;
+
+    state.file_picker_pending_dir = DisplayablePathBuf::from_path(path);
+    state.file_picker_pending_dir_revision = state.file_picker_pending_dir_revision.wrapping_add(1);
+    state.file_picker_entries = None;
+    state.file_picker_autocomplete.clear();
+    Ok(())
 }
 
 // Returns Some(path) if the path refers to a file.
@@ -345,8 +415,12 @@ fn draw_dialog_saveas_refresh_files(state: &mut State) {
 
     if let Ok(iter) = fs::read_dir(dir) {
         for entry in iter.flatten() {
+            let mut name = entry.file_name();
+            if !state.file_picker_show_hidden && name.as_encoded_bytes().starts_with(b".") {
+                continue;
+            }
+
             if let Ok(metadata) = entry.metadata() {
-                let mut name = entry.file_name();
                 let dir = metadata.is_dir()
                     || (metadata.is_symlink()
                         && fs::metadata(entry.path()).is_ok_and(|m| m.is_dir()));
