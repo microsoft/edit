@@ -1,6 +1,7 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT License.
 
+use std::fs::File;
 use std::hint::black_box;
 use std::io::Cursor;
 use std::path::Path;
@@ -160,6 +161,22 @@ fn bench_buffer(c: &mut Criterion) {
         })
         .bench_function(BenchmarkId::new("TextBuffer", "rustcode"), |b| {
             b.iter(bench_text_buffer);
+        })
+        .throughput(Throughput::Bytes(data.end_content.len() as u64))
+        .bench_function(BenchmarkId::new("TextBuffer", "write_file/normalized"), |b| {
+            let mut buf = buffer::TextBuffer::new(false).unwrap();
+            buf.set_crlf(false);
+            buf.write_raw(data.end_content.as_bytes());
+            buf.normalize_newlines(true);
+
+            #[cfg(windows)]
+            let mut file = File::create("NUL").unwrap();
+            #[cfg(not(windows))]
+            let mut file = File::create("/dev/null").unwrap();
+
+            b.iter(|| {
+                buf.write_file(&mut file).unwrap();
+            });
         });
 }
 
@@ -214,31 +231,44 @@ fn bench_json(c: &mut Criterion) {
 }
 
 fn bench_lsh(c: &mut Criterion) {
-    let bytes = include_bytes!("../../../assets/highlighting-tests/markdown.md");
-    let bytes = &bytes[..];
-    let lang = lsh::LANGUAGES.iter().find(|lang| lang.id == "markdown").unwrap();
-    let highlighter = lsh::Highlighter::new(black_box(&bytes), lang);
+    // It would be overkill to include all types of files, so this is a subset of
+    // those which are particularly complex or those I expect to be very large files.
+    const TESTS: &[(&str, &[u8])] = &[
+        ("javascript", include_bytes!("../../../assets/highlighting-tests/javascript.js")),
+        ("markdown", include_bytes!("../../../assets/highlighting-tests/markdown.md")),
+        ("sql", include_bytes!("../../../assets/highlighting-tests/sql.sql")),
+    ];
 
-    c.benchmark_group("lsh").throughput(Throughput::Bytes(bytes.len() as u64)).bench_function(
-        "markdown",
-        |b| {
-            b.iter(|| {
-                let mut h = highlighter.clone();
-                loop {
-                    let scratch = scratch_arena(None);
-                    let res = h.parse_next_line(&scratch);
-                    if res.is_empty() {
-                        break;
-                    }
-                }
-            })
-        },
-    );
+    let mut group = c.benchmark_group("lsh");
 
-    c.benchmark_group("lsh").bench_function("process_file_associations", |b| {
+    group.bench_function("process_file_associations", |b| {
         let path = Path::new("/some/long/path/to/file/foo.bar.foo.bar.foo.bar");
         b.iter(|| lsh::process_file_associations(lsh::FILE_ASSOCIATIONS, black_box(path)))
     });
+
+    for &(id, bytes) in TESTS {
+        let (_, lines) = simd::lines_fwd(bytes, 0, 0, CoordType::MAX);
+        let lang = lsh::LANGUAGES.iter().find(|lang| lang.id == id).unwrap();
+        let highlighter = lsh::Highlighter::new(&bytes, lang);
+
+        group
+            .throughput(Throughput::ElementsAndBytes {
+                elements: lines as u64,
+                bytes: bytes.len() as u64,
+            })
+            .bench_function(id, |b| {
+                b.iter(|| {
+                    let mut h = highlighter.clone();
+                    loop {
+                        let scratch = scratch_arena(None);
+                        let res = h.parse_next_line(&scratch);
+                        if res.is_empty() {
+                            break;
+                        }
+                    }
+                })
+            });
+    }
 }
 
 fn bench_oklab(c: &mut Criterion) {

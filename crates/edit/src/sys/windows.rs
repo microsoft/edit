@@ -195,7 +195,7 @@ pub fn reopen_stdin_if_redirected() -> io::Result<Option<File>> {
 }
 
 /// Switches the terminal into raw mode, etc.
-pub fn switch_modes() -> io::Result<()> {
+pub fn switch_modes() -> io::Result<Size> {
     unsafe {
         // `kernel32.dll` doesn't exist on OneCore variants of Windows.
         // NOTE: `kernelbase.dll` is NOT a stable API to rely on. In our case it's the best option though.
@@ -253,7 +253,7 @@ pub fn switch_modes() -> io::Result<()> {
         check_bool_return(Console::SetConsoleCP(Globalization::CP_UTF8))?;
         check_bool_return(Console::SetConsoleOutputCP(Globalization::CP_UTF8))?;
 
-        Ok(())
+        get_window_size()
     }
 }
 
@@ -282,7 +282,7 @@ impl Drop for Deinit {
     }
 }
 
-pub fn get_window_size() -> io::Result<Size> {
+fn get_window_size() -> io::Result<Size> {
     unsafe {
         let mut info: Console::CONSOLE_SCREEN_BUFFER_INFOEX = mem::zeroed();
         info.cbSize = mem::size_of::<Console::CONSOLE_SCREEN_BUFFER_INFOEX>() as u32;
@@ -644,6 +644,31 @@ pub fn preferred_languages<'a>(arena: &'a Arena) -> BVec<'a, &'a str> {
     let mut res = BVec::empty();
     res.extend_sloppy(arena, langs.split_terminator('\0').filter(|s| !s.is_empty()));
     res
+}
+
+#[cfg(test)]
+pub fn memfd() -> io::Result<File> {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_DELETE_ON_CLOSE,
+    };
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let path = std::env::temp_dir().join(format!(
+        "edit-memfd-{}-{}.tmp",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed),
+    ));
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .custom_flags(FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE)
+        .open(&path)
 }
 
 #[inline]

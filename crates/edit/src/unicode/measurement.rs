@@ -355,6 +355,12 @@ impl<'doc> MeasurementConfig<'doc> {
                 // Of course we only need to do this if the cursor isn't on a wrap opportunity already.
 
                 // The loop below should not modify the target we already found.
+                // It restarts at `offset`, because the loop above may have already consumed the
+                // cluster there (e.g. when the visual target is in the middle of a wide glyph).
+                let mut chunk_iter = Utf8Chars::new(self.buffer.read_forward(offset), 0);
+                let mut chunk_range = offset..offset + chunk_iter.len();
+                let mut props_next_cluster = ucd_start_of_text_properties();
+                let mut offset_lookahead = offset;
                 let mut visual_pos_x_lookahead = visual_pos_x;
 
                 loop {
@@ -403,7 +409,7 @@ impl<'doc> MeasurementConfig<'doc> {
                         }
                     }
 
-                    if offset_next_cluster == offset {
+                    if offset_next_cluster == offset_lookahead {
                         // No advance and the iterator is empty? End of text reached.
                         if chunk_iter.is_empty() {
                             break;
@@ -433,10 +439,13 @@ impl<'doc> MeasurementConfig<'doc> {
                     if visual_pos_x_lookahead > self.word_wrap_column {
                         visual_pos_x -= wrap_opp_visual_pos_x;
                         visual_pos_y += 1;
+                        wrap_opp = false;
                         break;
                     } else if !ucd_line_break_joins(props_current_cluster, props_next_cluster) {
                         break;
                     }
+
+                    offset_lookahead = offset_next_cluster;
                 }
             }
 
@@ -579,7 +588,7 @@ mod test {
                 logical_pos: Point { x: 5, y: 0 },
                 visual_pos: Point { x: 1, y: 1 },
                 column: 5,
-                wrap_opp: true,
+                wrap_opp: false,
             }
         );
 
@@ -664,6 +673,49 @@ mod test {
                 wrap_opp: false,
             }
         );
+    }
+
+    #[test]
+    fn test_measure_forward_word_wrap_lookahead() {
+        // The lookahead must stop at the end of the text instead of
+        // re-measuring the last cluster until it exceeds the row.
+        //   |foo bar |
+        let text = "foo bar".as_bytes();
+        let cursor = MeasurementConfig::new(&text)
+            .with_word_wrap_column(8)
+            .goto_logical(Point { x: 6, y: 0 });
+        assert_eq!(cursor.visual_pos, Point { x: 6, y: 0 });
+
+        // The lookahead must include the wide cluster the visual target landed inside of.
+        //   |a     |
+        //   |b＄cd |
+        //   |e     |
+        let text = "a b＄cd e".as_bytes();
+        let cursor = MeasurementConfig::new(&text)
+            .with_word_wrap_column(6)
+            .goto_visual(Point { x: 4, y: 0 });
+        assert_eq!(cursor.logical_pos, Point { x: 2, y: 0 });
+        assert_eq!(cursor.visual_pos, Point { x: 2, y: 0 });
+    }
+
+    #[test]
+    fn test_measure_forward_word_wrap_resume() {
+        //   |a␣    |
+        //   |bcdefg|
+        //   |h     |
+        let text = "a bcdefgh".as_bytes();
+        let cfg = MeasurementConfig::new(&text).with_word_wrap_column(6);
+
+        // The lookahead moves "bcdefgh" to the next line,
+        // which leaves no wrap opportunity on it before the cursor.
+        let cursor = cfg.clone().goto_logical(Point { x: 4, y: 0 });
+        assert_eq!(cursor.visual_pos, Point { x: 2, y: 1 });
+        assert!(!cursor.wrap_opp);
+
+        // Continuing from there must hard wrap "bcdefgh", same as measuring from the start.
+        let end = cfg.clone().with_cursor(cursor).goto_offset(text.len());
+        assert_eq!(end, cfg.clone().goto_offset(text.len()));
+        assert_eq!(end.visual_pos, Point { x: 1, y: 2 });
     }
 
     #[test]

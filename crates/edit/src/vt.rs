@@ -205,6 +205,11 @@ impl<'input> Stream<'_, 'input> {
                     'P' => {
                         self.parser.state = State::Dcs;
                     }
+                    '\x1b' => {
+                        // Per VT100, a new ESC cancels the escape sequence in progress
+                        // and stays in the Esc state so whatever follows (e.g. `[A`)
+                        // is still parsed as a sequence instead of leaking as text.
+                    }
                     c => {
                         self.parser.state = State::Ground;
                         return Some(Token::Esc(c));
@@ -247,11 +252,15 @@ impl<'input> Stream<'_, 'input> {
                                 if self.parser.csi.param_count != 0
                                     || self.parser.csi.params[0] != 0
                                 {
-                                    self.parser.csi.param_count += 1;
+                                    self.parser.csi.param_count = (self.parser.csi.param_count + 1)
+                                        .min(self.parser.csi.params.len());
                                 }
                                 return Some(Token::Csi(&self.parser.csi));
                             }
-                            b';' => self.parser.csi.param_count += 1,
+                            b';' => {
+                                self.parser.csi.param_count = (self.parser.csi.param_count + 1)
+                                    .min(self.parser.csi.params.len());
+                            }
                             b'<'..=b'?' => self.parser.csi.private_byte = c as char,
                             _ => {}
                         }
