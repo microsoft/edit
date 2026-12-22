@@ -3,7 +3,6 @@
 
 use edit::framebuffer::IndexedColor;
 use edit::helpers::*;
-use edit::icu;
 use edit::input::{kbmod, vk};
 use edit::tui::*;
 
@@ -11,7 +10,7 @@ use crate::localization::*;
 use crate::state::*;
 
 pub fn draw_editor(ctx: &mut Context, state: &mut State) {
-    if !matches!(state.wants_search.kind, StateSearchKind::Hidden | StateSearchKind::Disabled) {
+    if state.wants_search.kind != StateSearchKind::Hidden {
         draw_search(ctx, state);
     }
 
@@ -35,11 +34,6 @@ pub fn draw_editor(ctx: &mut Context, state: &mut State) {
 }
 
 fn draw_search(ctx: &mut Context, state: &mut State) {
-    let mut icu_loaded = true;
-    if icu::init().is_err() {
-        icu_loaded = false;
-    }
-
     let Some(doc) = state.documents.active() else {
         state.wants_search.kind = StateSearchKind::Hidden;
         return;
@@ -147,13 +141,6 @@ fn draw_search(ctx: &mut Context, state: &mut State) {
 
             if change {
                 action = change_action;
-            }
-            // put some label to mark that find/replace is in fallback mode
-            if !icu_loaded {
-                ctx.styled_label_begin("no-icu-label");
-                ctx.styled_label_set_attributes(edit::framebuffer::Attributes::Bold);
-                ctx.styled_label_add_text("UTF-8");
-                ctx.styled_label_end();
             }
         }
         ctx.table_end();
