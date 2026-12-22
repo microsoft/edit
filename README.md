@@ -44,6 +44,33 @@ You can install the latest version with Homebrew:
 brew install msedit
 ```
 
+## Settings
+
+Edit is configured via a `settings.json` file, similar to VS Code.
+You can open via File > Preferences.
+Changes take effect the next time Edit is started.
+
+```jsonc
+{
+    // Controls whether the editor automatically adjust the indentation when users type.
+    // - "none": The editor will not insert indentation automatically.
+    // - "keep": The editor will keep the current line's indentation. (default)
+    "editor.autoIndent": "keep",
+
+    // Remove trailing auto inserted whitespace. (default: true)
+    "editor.trimAutoWhitespace": true,
+
+    // Configure glob patterns of file associations to languages.
+    // Patterns will match on the path of a file if they contain a `/`
+    // and otherwise will match only the name of the file.
+    "files.associations": {
+        "*.foo": "text", // "text" allows you to disable highlighting
+        "*.bar": "markdown",
+        "**/config/*.conf": "properties"
+    }
+}
+```
+
 ## Build Instructions
 
 * [Install Rust](https://www.rust-lang.org/tools/install)
