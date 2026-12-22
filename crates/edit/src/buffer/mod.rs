@@ -1186,7 +1186,7 @@ impl TextBuffer {
 
         // If we previously searched through the entire document and found 0 matches,
         // then we can avoid searching again.
-        if search.no_matches {
+        if search.no_matches && search.buffer_generation == self.buffer.generation() {
             return Ok(());
         }
 
@@ -1366,6 +1366,7 @@ impl TextBuffer {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
             search.next_search_offset = offset;
+            search.no_matches = false;
         } else if search.next_search_offset != offset {
             search.next_search_offset = offset;
             search.regex.reset(offset);
@@ -4217,5 +4218,21 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    // A search without hits must be repeated once the text changed.
+    #[test]
+    fn test_find_after_edit_without_match() {
+        let mut buf = prep_buffer("bar ");
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert!(!buf.has_selection());
+
+        buf.write_raw(b"foo foo ");
+
+        for expected in [(0, 3), (4, 7), (0, 3)] {
+            buf.find_and_select("foo", Default::default()).unwrap();
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), expected);
+        }
     }
 }
