@@ -1217,7 +1217,7 @@ impl TextBuffer {
         // Editors traditionally replace the previous search hit, not the next possible one.
         if let Some(search) = &self.search {
             let search = unsafe { &mut *search.get() };
-            if search.selection_generation == self.selection_generation {
+            if !search.no_matches && search.selection_generation == self.selection_generation {
                 let scratch = scratch_arena(None);
                 let zero_width = self.selection.is_none();
                 let parsed_replacements =
@@ -1365,8 +1365,8 @@ impl TextBuffer {
         if search.buffer_generation != self.buffer.generation() {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
-            search.next_search_offset = offset;
             search.no_matches = false;
+            search.next_search_offset = offset;
         } else if search.next_search_offset != offset {
             search.next_search_offset = offset;
             search.regex.reset(offset);
@@ -4175,6 +4175,25 @@ mod tests {
     }
 
     #[test]
+    fn test_find_after_edit_without_match() {
+        let mut buf = prep_buffer("bar ");
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert!(!buf.has_selection());
+
+        // A miss isn't a zero-width match.
+        buf.find_and_replace("foo", Default::default(), b"x").unwrap();
+        assert_eq!(buffer_stored_bytes(&buf), b"bar ");
+
+        buf.write_raw(b"foo foo ");
+
+        for expected in [(0, 3), (4, 7), (0, 3)] {
+            buf.find_and_select("foo", Default::default()).unwrap();
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), expected);
+        }
+    }
+
+    #[test]
     fn test_replace_at_end_wraps_to_first_match() {
         let mut buf = prep_buffer("foo foo");
         buf.find_and_select("foo", Default::default()).unwrap();
@@ -4218,21 +4237,5 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
-    }
-
-    // A search without hits must be repeated once the text changed.
-    #[test]
-    fn test_find_after_edit_without_match() {
-        let mut buf = prep_buffer("bar ");
-        buf.find_and_select("foo", Default::default()).unwrap();
-        assert!(!buf.has_selection());
-
-        buf.write_raw(b"foo foo ");
-
-        for expected in [(0, 3), (4, 7), (0, 3)] {
-            buf.find_and_select("foo", Default::default()).unwrap();
-            let (beg, end) = buf.selection_range().unwrap();
-            assert_eq!((beg.offset, end.offset), expected);
-        }
     }
 }
