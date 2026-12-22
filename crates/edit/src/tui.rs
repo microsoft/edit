@@ -184,7 +184,7 @@ fn textarea_auto_scroll_delta(inner: Rect, text_rect: Rect, down: Point, mouse: 
     }
 
     fn calc(min: CoordType, max: CoordType, down: CoordType, mouse: CoordType) -> CoordType {
-        let zone_height = ((max - min) / 2).min(3);
+        let zone_height = ((max - min) / 2).clamp(0, 3);
         let scroll_min = down.min(min + zone_height);
         let scroll_max = down.max(max - zone_height - 1);
         let delta_min = (mouse - scroll_min).clamp(-zone_height, 0);
@@ -616,9 +616,7 @@ impl Tui {
             Some(Input::Scroll(scroll)) => {
                 self.update_mouse_hover(scroll.position);
 
-                if self.mouse_state != InputMouseState::None {
-                    self.reset_mouse_clicks();
-                }
+                self.reset_mouse_clicks();
 
                 let mut delta = scroll.delta;
                 delta.x *= 7;
@@ -2338,7 +2336,11 @@ impl<'a> Context<'a, '_> {
             && self.tui.was_mouse_down_on_node(node_prev.id)
             && self.tui.is_node_focused(node_prev.id);
 
-        if self.input_scroll_delta != Point::default()
+        let mouse = self.tui.mouse_position;
+        let down = self.tui.mouse_down_position;
+        let wheel = self.input_scroll_delta != Point::default();
+        let mut event = self.input_mouse_event;
+        if wheel
             && (active_left_down
                 || (self.tui.mouse_state != InputMouseState::Left
                     && self.tui.was_mouse_hover_on_node(node_prev.id)))
@@ -2347,51 +2349,29 @@ impl<'a> Context<'a, '_> {
             tc.scroll_offset.x += self.input_scroll_delta.x;
             tc.scroll_offset.y += self.input_scroll_delta.y;
             self.textarea_adjust_scroll_offset(tc);
-
-            if active_left_down {
-                if select_rect.contains(self.tui.mouse_down_position) {
-                    let mouse = self.tui.mouse_position;
-                    if tc.scroll_offset != old_scroll {
-                        let pos = Point {
-                            x: mouse.x - text_rect.left + tc.scroll_offset.x,
-                            y: mouse.y - inner.top + tc.scroll_offset.y,
-                        };
-                        let mut tb = tc.buffer.borrow_mut();
-                        tb.selection_update_visual(pos);
-                        tc.preferred_column = tb.cursor_visual_pos().x;
-                    }
-
-                    let auto_delta = textarea_auto_scroll_delta(
-                        inner,
-                        text_rect,
-                        self.tui.mouse_down_position,
-                        mouse,
-                    );
-                    if auto_delta != Point::default() {
-                        self.tui.read_timeout = time::Duration::from_millis(25);
-                    }
-                } else if tc.scroll_offset_y_drag_start != CoordType::MIN {
+            if !active_left_down || !select_rect.contains(down) || old_scroll == tc.scroll_offset {
+                if active_left_down && tc.scroll_offset_y_drag_start != CoordType::MIN {
                     tc.scroll_offset_y_drag_start += tc.scroll_offset.y - old_scroll.y;
                 }
+                self.set_input_consumed();
+                return false;
             }
-
-            self.set_input_consumed();
-            return false;
+            // The document moved under the pointer. Extend the drag at its new position.
+            event = InputMouseEvent::Move;
         }
 
-        match self.input_mouse_event {
+        match event {
             InputMouseEvent::LeftDown if active_left_down => {
-                let mouse = self.tui.mouse_position;
                 let mut make_cursor_visible = false;
 
-                if select_rect.contains(self.tui.mouse_down_position) {
+                if select_rect.contains(down) {
                     let pos = Point {
                         x: mouse.x - text_rect.left + tc.scroll_offset.x,
                         y: mouse.y - inner.top + tc.scroll_offset.y,
                     };
                     let mut tb = tc.buffer.borrow_mut();
 
-                    if !text_rect.contains(self.tui.mouse_down_position) {
+                    if !text_rect.contains(down) {
                         let y = if tb.is_word_wrap_enabled() {
                             tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
                             tb.cursor_logical_pos().y
@@ -2420,29 +2400,22 @@ impl<'a> Context<'a, '_> {
 
                     self.set_input_consumed();
                     return make_cursor_visible;
-                } else if track_rect.contains(self.tui.mouse_down_position) {
+                } else if track_rect.contains(down) {
                     tc.scroll_offset_y_drag_start = tc.scroll_offset.y;
                     self.set_input_consumed();
                     return false;
                 }
             }
             InputMouseEvent::Move | InputMouseEvent::Tick if active_left_down => {
-                let mouse = self.tui.mouse_position;
-
-                if select_rect.contains(self.tui.mouse_down_position) {
-                    let auto_delta = textarea_auto_scroll_delta(
-                        inner,
-                        text_rect,
-                        self.tui.mouse_down_position,
-                        mouse,
-                    );
-                    if self.input_mouse_event == InputMouseEvent::Move
-                        || auto_delta != Point::default()
-                    {
+                if select_rect.contains(down) {
+                    let auto_delta = textarea_auto_scroll_delta(inner, text_rect, down, mouse);
+                    if event == InputMouseEvent::Move || auto_delta != Point::default() {
                         if auto_delta != Point::default() {
-                            tc.scroll_offset.x += auto_delta.x;
-                            tc.scroll_offset.y += auto_delta.y;
-                            self.textarea_adjust_scroll_offset(tc);
+                            if !wheel {
+                                tc.scroll_offset.x += auto_delta.x;
+                                tc.scroll_offset.y += auto_delta.y;
+                                self.textarea_adjust_scroll_offset(tc);
+                            }
                             self.tui.read_timeout = time::Duration::from_millis(25);
                         }
 
@@ -2458,13 +2431,13 @@ impl<'a> Context<'a, '_> {
                         return false;
                     }
                 } else if tc.scroll_offset_y_drag_start != CoordType::MIN
-                    && self.input_mouse_event == InputMouseEvent::Move
+                    && event == InputMouseEvent::Move
                 {
                     let scrollable_height = tc.buffer.borrow().visual_line_count() - 1;
                     if scrollable_height > 0 {
                         let trackable = track_rect.height() - tc.thumb_height;
                         if trackable > 0 {
-                            let delta_y = mouse.y - self.tui.mouse_down_position.y;
+                            let delta_y = mouse.y - down.y;
                             tc.scroll_offset.y = tc.scroll_offset_y_drag_start
                                 + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
                                     as CoordType;
@@ -2996,6 +2969,11 @@ impl<'a> Context<'a, '_> {
             *sc = sc_prev.clone();
         }
 
+        if self.tui.mouse_state != InputMouseState::Left
+            || self.input_mouse_event == InputMouseEvent::LeftDown
+        {
+            sc.scroll_offset_y_drag_start = CoordType::MIN;
+        }
         if !self.input_consumed {
             let container_rect = prev_container.inner;
             let track_rect = Rect {
@@ -3049,9 +3027,6 @@ impl<'a> Context<'a, '_> {
                         }
 
                         self.set_input_consumed();
-                    }
-                    InputMouseEvent::Up => {
-                        sc.scroll_offset_y_drag_start = CoordType::MIN;
                     }
                     _ => {}
                 }

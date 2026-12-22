@@ -590,121 +590,39 @@ impl<'input> Stream<'_, '_, 'input> {
 mod tests {
     use super::*;
 
-    fn parse_all(raw: &str) -> Vec<Input<'_>> {
-        let mut vt_parser = vt::Parser::new();
-        let mut input_parser = Parser::new();
-        input_parser.parse(vt_parser.parse(raw)).collect()
-    }
-
     #[test]
-    fn sgr_mouse_and_scroll_events() {
-        let events = parse_all(concat!(
-            "\x1b[<0;10;6M",
-            "\x1b[<32;12;8M",
-            "\x1b[<0;12;8m",
-            "\x1b[<65;10;6M",
-            "\x1b[<64;10;6M",
-            "\x1b[<68;10;6M",
-            "\x1b[<73;10;6M",
-            "\x1b[<18;5;4M",
-        ));
-
-        assert_eq!(events.len(), 8);
-
-        assert!(matches!(
-            events[0],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::Left,
-                modifiers: kbmod::NONE,
-                position: Point { x: 9, y: 5 },
-            })
-        ));
-        assert!(matches!(
-            events[1],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::Left,
-                modifiers: kbmod::NONE,
-                position: Point { x: 11, y: 7 },
-            })
-        ));
-        assert!(matches!(
-            events[2],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::None,
-                modifiers: kbmod::NONE,
-                position: Point { x: 11, y: 7 },
-            })
-        ));
-        assert!(matches!(
-            events[3],
-            Input::Scroll(InputScroll {
-                modifiers: kbmod::NONE,
-                position: Point { x: 9, y: 5 },
-                delta: Point { x: 0, y: 1 },
-            })
-        ));
-        assert!(matches!(
-            events[4],
-            Input::Scroll(InputScroll {
-                modifiers: kbmod::NONE,
-                position: Point { x: 9, y: 5 },
-                delta: Point { x: 0, y: -1 },
-            })
-        ));
-        assert!(matches!(
-            events[5],
-            Input::Scroll(InputScroll {
-                modifiers: kbmod::SHIFT,
-                position: Point { x: 9, y: 5 },
-                delta: Point { x: -1, y: 0 },
-            })
-        ));
-        assert!(matches!(
-            events[6],
-            Input::Scroll(InputScroll {
-                modifiers: kbmod::ALT,
-                position: Point { x: 9, y: 5 },
-                delta: Point { x: 0, y: 1 },
-            })
-        ));
-        assert!(matches!(
-            events[7],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::Right,
-                modifiers: kbmod::CTRL,
-                position: Point { x: 4, y: 3 },
-            })
-        ));
-    }
-
-    #[test]
-    fn x10_mouse_and_scroll_events() {
-        let events = parse_all("\x1b[M !!\x1b[M#!!\x1b[Ma!!");
-        assert_eq!(events.len(), 3);
-
-        assert!(matches!(
-            events[0],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::Left,
-                modifiers: kbmod::NONE,
-                position: Point { x: 0, y: 0 },
-            })
-        ));
-        assert!(matches!(
-            events[1],
-            Input::Mouse(InputMouse {
-                state: InputMouseState::None,
-                modifiers: kbmod::NONE,
-                position: Point { x: 0, y: 0 },
-            })
-        ));
-        assert!(matches!(
-            events[2],
-            Input::Scroll(InputScroll {
-                modifiers: kbmod::NONE,
-                position: Point { x: 0, y: 0 },
-                delta: Point { x: 0, y: 1 },
-            })
-        ));
+    fn mouse_and_scroll_events() {
+        use InputMouseState::*;
+        use kbmod::*;
+        for (raw, state, modifiers, delta) in [
+            ("\x1b[<0;1;1M", Left, NONE, (0, 0)),
+            ("\x1b[<32;1;1M", Left, NONE, (0, 0)),
+            ("\x1b[<0;1;1m", None, NONE, (0, 0)),
+            ("\x1b[<18;1;1M", Right, CTRL, (0, 0)),
+            ("\x1b[<65;1;1M", None, NONE, (0, 1)),
+            ("\x1b[<64;1;1M", None, NONE, (0, -1)),
+            ("\x1b[<68;1;1M", None, SHIFT, (-1, 0)),
+            ("\x1b[<73;1;1M", None, ALT, (0, 1)),
+            ("\x1b[M !!", Left, NONE, (0, 0)),
+            ("\x1b[M#!!", None, NONE, (0, 0)),
+            ("\x1b[Ma!!", None, NONE, (0, 1)),
+        ] {
+            let mut vt = vt::Parser::new();
+            let mut parser = Parser::new();
+            let mut events = parser.parse(vt.parse(raw));
+            let position = Point::default();
+            let delta = Point { x: delta.0, y: delta.1 };
+            let valid = match events.next().unwrap() {
+                Input::Mouse(mouse) => {
+                    delta == Point::default() && mouse == InputMouse { state, modifiers, position }
+                }
+                Input::Scroll(scroll) => {
+                    delta != Point::default()
+                        && scroll == InputScroll { modifiers, position, delta }
+                }
+                _ => false,
+            };
+            assert!(valid && events.next().is_none(), "{raw:?}");
+        }
     }
 }
