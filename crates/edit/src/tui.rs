@@ -149,7 +149,9 @@ use std::rc::Rc;
 use std::{io, iter, mem, ptr, time};
 
 use crate::arena::{Arena, arena_format, arena_write_fmt, scratch_arena};
-use crate::buffer::{CursorMovement, MoveLineDirection, RcTextBuffer, TextBuffer};
+use crate::buffer::{
+    CursorMovement, MoveLineDirection, RcTextBuffer, SelectionDrag, SelectionUnit, TextBuffer,
+};
 use crate::cell::*;
 use crate::clipboard::Clipboard;
 use crate::collections::{BString, BVec};
@@ -2356,70 +2358,33 @@ impl<'a> Context<'a, '_> {
             if select_rect.contains(self.tui.mouse_down_position) {
                 if self.tui.mouse_state == MouseState::Pressed(MouseButton::Left) {
                     content.selection_drag = None;
-                    if !text_rect.contains(self.tui.mouse_down_position) {
-                        let y = if tb.is_word_wrap_enabled() {
-                            tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
-                            tb.cursor_logical_pos().y
-                        } else {
-                            pos.y
-                        };
-                        tb.cursor_move_to_logical(Point { x: 0, y });
-                        tb.selection_update_logical(Point { x: 0, y: y + 1 });
-                    } else {
-                        match self.input_mouse_click {
-                            5.. => {}
-                            4 => tb.select_all(),
-                            3 => {
-                                tb.select_line();
-                                let selection = tb.selection_range().map_or_else(
-                                    || {
-                                        let pos = tb.cursor_logical_pos();
-                                        (pos, pos)
-                                    },
-                                    |(start, end)| (start.logical_pos, end.logical_pos),
-                                );
-                                content.selection_drag = Some((
-                                    MouseSelectionGranularity::Line,
-                                    selection.0,
-                                    selection.1,
-                                ));
+                    let in_margin = !text_rect.contains(self.tui.mouse_down_position);
+                    match (in_margin, self.input_mouse_click) {
+                        (true, _) | (_, 3) => {
+                            content.selection_drag =
+                                Some(tb.start_unit_selection(pos, SelectionUnit::Line));
+                        }
+                        (_, 2) => {
+                            content.selection_drag =
+                                Some(tb.start_unit_selection(pos, SelectionUnit::Word));
+                        }
+                        (_, 4) => tb.select_all(),
+                        (_, 5..) => {}
+                        _ => {
+                            if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
+                                tb.selection_update_visual(pos);
+                            } else {
+                                tb.cursor_move_to_visual(pos);
                             }
-                            2 => {
-                                tb.select_word();
-                                let selection = tb.selection_range().map_or_else(
-                                    || {
-                                        let pos = tb.cursor_logical_pos();
-                                        (pos, pos)
-                                    },
-                                    |(start, end)| (start.logical_pos, end.logical_pos),
-                                );
-                                content.selection_drag = Some((
-                                    MouseSelectionGranularity::Word,
-                                    selection.0,
-                                    selection.1,
-                                ));
-                            }
-                            _ => {
-                                if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
-                                    // TODO: Untested because Windows Terminal surprisingly doesn't support Shift+Click.
-                                    tb.selection_update_visual(pos);
-                                } else {
-                                    tb.cursor_move_to_visual(pos);
-                                }
-                                tc.preferred_column = tb.cursor_visual_pos().x;
-                                make_cursor_visible = true;
-                            }
+                            make_cursor_visible = true;
                         }
                     }
+                    tc.preferred_column = tb.cursor_visual_pos().x;
                 } else if self.tui.mouse_is_drag {
-                    match content.selection_drag {
-                        Some((MouseSelectionGranularity::Word, start, end)) => {
-                            tb.selection_update_word_visual(pos, (start, end));
-                        }
-                        Some((MouseSelectionGranularity::Line, start, end)) => {
-                            tb.selection_update_line_visual(pos, (start, end));
-                        }
-                        None => tb.selection_update_visual(pos),
+                    if let Some(drag) = content.selection_drag {
+                        tb.update_unit_selection(pos, drag);
+                    } else {
+                        tb.selection_update_visual(pos);
                     }
                     tc.preferred_column = tb.cursor_visual_pos().x;
 
@@ -3864,19 +3829,13 @@ struct TextContent<'a> {
     overflow: Overflow,
 }
 
-#[derive(Clone, Copy)]
-enum MouseSelectionGranularity {
-    Word,
-    Line,
-}
-
 /// NOTE: Must not contain items that require drop().
 struct TextareaContent<'a> {
     view: &'a TextBufferView,
 
     // Carries over between frames.
     scroll_offset_y_drag_start: CoordType,
-    selection_drag: Option<(MouseSelectionGranularity, Point, Point)>,
+    selection_drag: Option<SelectionDrag>,
     thumb_height: CoordType,
 
     single_line: bool,

@@ -97,6 +97,20 @@ struct TextBufferSelection {
     end: Point,
 }
 
+#[derive(Clone, Copy)]
+pub enum SelectionUnit {
+    Word,
+    Line,
+}
+
+/// The original unit's logical bounds stay fixed even when the drag reverses direction.
+#[derive(Clone, Copy)]
+pub struct SelectionDrag {
+    unit: SelectionUnit,
+    beg: Point,
+    end: Point,
+}
+
 /// Self-explanatory.
 #[derive(Debug, Copy, Clone, Eq, PartialEq)]
 enum NewlineFormat {
@@ -1142,40 +1156,53 @@ impl TextBuffer {
 
     /// Select the current word.
     pub fn select_word(&mut self) {
-        let Range { start, end } = navigation::word_select(&self.buffer, self.cursor.offset);
-        let beg = self.cursor_move_to_offset_internal(self.cursor, start);
-        let end = self.cursor_move_to_offset_internal(beg, end);
-        unsafe { self.set_cursor(end) };
-        self.set_selection(Some(TextBufferSelection {
-            beg: beg.logical_pos,
-            end: end.logical_pos,
-        }));
+        let (beg, end) = self.unit_bounds(self.cursor, SelectionUnit::Word);
+        self.select_from(beg.logical_pos, end);
     }
 
     /// Select the current line.
     pub fn select_line(&mut self) {
-        let beg = self.cursor_move_to_logical_internal(
-            self.cursor,
-            Point { x: 0, y: self.cursor.logical_pos.y },
-        );
-        let end = self
-            .cursor_move_to_logical_internal(beg, Point { x: 0, y: self.cursor.logical_pos.y + 1 });
-        unsafe { self.set_cursor(end) };
-        self.set_selection(Some(TextBufferSelection {
-            beg: beg.logical_pos,
-            end: end.logical_pos,
-        }));
+        let (beg, end) = self.unit_bounds(self.cursor, SelectionUnit::Line);
+        self.select_from(beg.logical_pos, end);
+    }
+
+    pub fn start_unit_selection(&mut self, pos: Point, unit: SelectionUnit) -> SelectionDrag {
+        let cursor = self.cursor_move_to_visual_internal(self.cursor, pos);
+        let (beg, end) = self.unit_bounds(cursor, unit);
+        self.select_from(beg.logical_pos, end);
+        SelectionDrag { unit, beg: beg.logical_pos, end: end.logical_pos }
+    }
+
+    pub fn update_unit_selection(&mut self, pos: Point, drag: SelectionDrag) {
+        let cursor = self.cursor_move_to_visual_internal(self.cursor, pos);
+        let (beg, end) = self.unit_bounds(cursor, drag.unit);
+        if beg.logical_pos < drag.beg {
+            self.select_from(drag.end, beg);
+        } else {
+            self.select_from(drag.beg, end);
+        }
+    }
+
+    fn unit_bounds(&self, cursor: Cursor, unit: SelectionUnit) -> (Cursor, Cursor) {
+        match unit {
+            SelectionUnit::Word => {
+                let Range { start, end } = navigation::word_select(&self.buffer, cursor.offset);
+                let beg = self.cursor_move_to_offset_internal(cursor, start);
+                (beg, self.cursor_move_to_offset_internal(beg, end))
+            }
+            SelectionUnit::Line => {
+                let y = cursor.logical_pos.y;
+                let beg = self.cursor_move_to_logical_internal(cursor, Point { x: 0, y });
+                (beg, self.cursor_move_to_logical_internal(beg, Point { x: 0, y: y + 1 }))
+            }
+        }
     }
 
     /// Select the entire document.
     pub fn select_all(&mut self) {
         let beg = Default::default();
         let end = self.cursor_move_to_logical_internal(beg, Point::MAX);
-        unsafe { self.set_cursor(end) };
-        self.set_selection(Some(TextBufferSelection {
-            beg: beg.logical_pos,
-            end: end.logical_pos,
-        }));
+        self.select_from(beg.logical_pos, end);
     }
 
     /// Starts a new selection, if there's none already.
@@ -1845,11 +1872,13 @@ impl TextBuffer {
             None => self.cursor.logical_pos,
         };
 
+        self.select_from(beg, cursor);
+    }
+
+    fn select_from(&mut self, beg: Point, cursor: Cursor) {
         self.set_cursor_internal(cursor);
         self.undo_barrier();
-
-        let end = self.cursor.logical_pos;
-        self.set_selection(if beg == end { None } else { Some(TextBufferSelection { beg, end }) });
+        self.set_selection(Some(TextBufferSelection { beg, end: cursor.logical_pos }));
     }
 
     fn set_cursor_for_selection_from(&mut self, beg: Cursor, end: Cursor) {
@@ -3658,6 +3687,52 @@ mod tests {
         let (start, end) = buf.selection_range().unwrap();
         assert_eq!((start.offset, end.offset), (6, "first\nmiddle\nlast".len()));
         assert_eq!(buf.selection.unwrap().beg, Point { x: 0, y: 1 });
+    }
+
+    #[track_caller]
+    fn assert_selection(buf: &mut TextBuffer, expected: &str, cursor: usize) {
+        assert_eq!(buf.extract_user_selection(false).unwrap(), expected.as_bytes());
+        assert_eq!(buf.cursor_offset(), cursor);
+    }
+
+    #[test]
+    fn test_drag_selection_word() {
+        let mut buf = prep_buffer("αβ two three");
+        let drag = buf.start_unit_selection(Point { x: 4, y: 0 }, SelectionUnit::Word);
+        assert_selection(&mut buf, "two", "αβ two".len());
+
+        buf.update_unit_selection(Point { x: 1, y: 0 }, drag);
+        assert_selection(&mut buf, "αβ two", 0);
+        buf.update_unit_selection(Point { x: 9, y: 0 }, drag);
+        assert_selection(&mut buf, "two three", "αβ two three".len());
+        buf.update_unit_selection(Point { x: 3, y: 0 }, drag);
+        assert_selection(&mut buf, "two", "αβ two".len());
+    }
+
+    #[test]
+    fn test_drag_selection_wrapped_line() {
+        let mut buf = prep_buffer("one\nmiddle\nlast");
+        buf.set_word_wrap(true);
+        buf.set_width(4);
+
+        let drag = buf.start_unit_selection(Point { x: 1, y: 2 }, SelectionUnit::Line);
+        assert_selection(&mut buf, "middle\n", "one\nmiddle\n".len());
+        buf.update_unit_selection(Point { x: 1, y: 0 }, drag);
+        assert_selection(&mut buf, "one\nmiddle\n", 0);
+        buf.update_unit_selection(Point { x: 1, y: 3 }, drag);
+        assert_selection(&mut buf, "middle\nlast", "one\nmiddle\nlast".len());
+    }
+
+    #[test]
+    fn test_drag_selection_empty_final_line() {
+        let mut buf = prep_buffer("first\n");
+        let drag = buf.start_unit_selection(Point { x: 0, y: 1 }, SelectionUnit::Line);
+        assert!(!buf.has_selection());
+        buf.update_unit_selection(Point { x: 2, y: 0 }, drag);
+        assert_selection(&mut buf, "first\n", 0);
+        buf.update_unit_selection(Point { x: 0, y: 1 }, drag);
+        assert!(!buf.has_selection());
+        assert_eq!(buf.cursor_offset(), "first\n".len());
     }
 
     #[track_caller]
