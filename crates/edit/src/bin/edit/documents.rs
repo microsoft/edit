@@ -6,7 +6,7 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use edit::buffer::{RcTextBuffer, TextBuffer};
+use edit::buffer::TextBuffer;
 use edit::helpers::{CoordType, Point};
 use edit::lsh::{FILE_ASSOCIATIONS, Language, process_file_associations};
 use edit::tui::{RcTextBufferView, TextBufferView};
@@ -184,9 +184,8 @@ impl DocumentManager {
     }
 
     pub fn add_untitled(&mut self) -> apperr::Result<&mut Document> {
-        let buffer = Self::create_buffer()?;
         let mut doc = Document {
-            view: TextBufferView::new_rc(buffer),
+            view: Self::create_view()?,
             path: None,
             dir: Default::default(),
             filename: Default::default(),
@@ -229,16 +228,13 @@ impl DocumentManager {
             return Ok(doc);
         }
 
-        let buffer = Self::create_buffer()?;
-        {
-            if let Some(file) = &mut file {
-                let mut tb = buffer.borrow_mut();
-                tb.read_file(file, None)?;
-            }
+        let view = Self::create_view()?;
+        if let Some(file) = &mut file {
+            view.buffer.borrow_mut().read_file(file, None)?;
         }
 
         let mut doc = Document {
-            view: TextBufferView::new_rc(buffer),
+            view,
             path: None,
             dir: None,
             filename: Default::default(),
@@ -287,7 +283,7 @@ impl DocumentManager {
         File::create(path).map_err(apperr::Error::from)
     }
 
-    fn create_buffer() -> apperr::Result<RcTextBuffer> {
+    fn create_view() -> apperr::Result<RcTextBufferView> {
         let buffer = TextBuffer::new_rc(false)?;
         {
             let mut tb = buffer.borrow_mut();
@@ -295,7 +291,9 @@ impl DocumentManager {
             tb.set_margin_enabled(true);
             tb.set_line_highlight_enabled(true);
         }
-        Ok(buffer)
+        let view = TextBufferView::new_rc(buffer);
+        view.set_scroll_beyond_last_line(Settings::borrow().scroll_beyond_last_line);
+        Ok(view)
     }
 }
 

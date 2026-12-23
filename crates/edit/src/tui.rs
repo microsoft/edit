@@ -180,7 +180,13 @@ pub type RcTextBufferView = Rc<TextBufferView>;
 
 impl TextBufferView {
     pub fn new_rc(buffer: RcTextBuffer) -> RcTextBufferView {
-        Rc::new(Self { buffer, state: Default::default() })
+        let state = TextareaState { scroll_beyond_last_line: true, ..Default::default() };
+        Rc::new(Self { buffer, state: SemiRefCell::new(state) })
+    }
+
+    /// Sets whether the last line can scroll all the way to the top of the viewport.
+    pub fn set_scroll_beyond_last_line(&self, enabled: bool) {
+        self.state.borrow_mut().scroll_beyond_last_line = enabled;
     }
 }
 
@@ -188,7 +194,16 @@ impl TextBufferView {
 struct TextareaState {
     scroll_offset: Point,
     scroll_offset_x_max: CoordType,
+    viewport_height: CoordType,
     preferred_column: CoordType,
+    scroll_beyond_last_line: bool,
+}
+
+impl TextareaState {
+    fn scroll_max_y(&self, lines: CoordType) -> CoordType {
+        let visible = if self.scroll_beyond_last_line { 1 } else { self.viewport_height.max(1) };
+        (lines - visible).max(0)
+    }
 }
 
 struct CachedTextBuffer {
@@ -1062,17 +1077,12 @@ impl Tui {
 
                 if !tc.single_line {
                     // Render the scrollbar.
-                    let track = Rect {
-                        left: inner_clipped.right - 1,
-                        top: inner_clipped.top,
-                        right: inner_clipped.right,
-                        bottom: inner_clipped.bottom,
-                    };
+                    let track = Rect { left: inner.right - 1, ..inner };
                     tc.thumb_height = self.framebuffer.draw_scrollbar(
                         inner_clipped,
                         track,
                         state.scroll_offset.y,
-                        tb.visual_line_count() + inner.height() - 1,
+                        inner.height() + state.scroll_max_y(tb.visual_line_count()),
                     );
                 }
             }
@@ -2231,6 +2241,18 @@ impl<'a> Context<'a, '_> {
                     content.thumb_height = content_prev.thumb_height;
                 }
 
+                // Keep the cursor visible when the viewport height changes.
+                if let height = node_prev.inner.height()
+                    && height > 0
+                    && height != state.viewport_height
+                {
+                    let row = tb.cursor_visual_pos().y - state.scroll_offset.y;
+                    if (height..state.viewport_height).contains(&row) {
+                        state.scroll_offset.y += row - height + 1;
+                    }
+                    state.viewport_height = height;
+                }
+
                 let mut text_width = node_prev.inner.width();
                 if !single_line {
                     // Subtract -1 to account for the scrollbar.
@@ -2242,8 +2264,9 @@ impl<'a> Context<'a, '_> {
                 make_cursor_visible |=
                     self.textarea_handle_input(&mut content, &node_prev, &mut tb, &mut state);
                 if make_cursor_visible {
-                    self.textarea_make_cursor_visible(&mut state, &node_prev, &tb);
+                    self.textarea_make_cursor_visible(&mut state, &tb);
                 }
+                self.textarea_adjust_scroll_offset(&mut state, &tb);
             } else {
                 debug_assert!(false);
             }
@@ -2253,8 +2276,6 @@ impl<'a> Context<'a, '_> {
         if dirty && let TextBufferPayload::Editline(text) = payload {
             tb.save_as_string(text);
         }
-
-        self.textarea_adjust_scroll_offset(&mut state, &tb);
 
         if single_line {
             node.attributes.fg = self.indexed(IndexedColor::Foreground);
@@ -2412,12 +2433,10 @@ impl<'a> Context<'a, '_> {
                         content.scroll_offset_y_drag_start = tc.scroll_offset.y;
                     }
 
-                    // The textarea supports 1 height worth of "scrolling beyond the end".
-                    // `track_height` is the same as the viewport height.
-                    let scrollable_height = tb.visual_line_count() - 1;
+                    let scrollable_height = tc.scroll_max_y(tb.visual_line_count());
+                    let trackable = track_rect.height() - content.thumb_height;
 
-                    if scrollable_height > 0 {
-                        let trackable = track_rect.height() - content.thumb_height;
+                    if scrollable_height > 0 && trackable > 0 {
                         let delta_y = mouse.y - self.tui.mouse_down_position.y;
                         tc.scroll_offset.y = content.scroll_offset_y_drag_start
                             + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
@@ -2838,12 +2857,7 @@ impl<'a> Context<'a, '_> {
         make_cursor_visible
     }
 
-    fn textarea_make_cursor_visible(
-        &self,
-        tc: &mut TextareaState,
-        node_prev: &Node,
-        tb: &TextBuffer,
-    ) {
+    fn textarea_make_cursor_visible(&self, tc: &mut TextareaState, tb: &TextBuffer) {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
@@ -2852,12 +2866,11 @@ impl<'a> Context<'a, '_> {
         scroll_x = scroll_x.min(cursor_x - 10);
         scroll_x = scroll_x.max(cursor_x - text_width + 10);
 
-        let viewport_height = node_prev.inner.height();
         let cursor_y = tb.cursor_visual_pos().y;
         // Scroll up if the cursor is above the visible area.
         scroll_y = scroll_y.min(cursor_y);
         // Scroll down if the cursor is below the visible area.
-        scroll_y = scroll_y.max(cursor_y - viewport_height + 1);
+        scroll_y = scroll_y.max(cursor_y - tc.viewport_height + 1);
 
         tc.scroll_offset.x = scroll_x;
         tc.scroll_offset.y = scroll_y;
@@ -2869,7 +2882,7 @@ impl<'a> Context<'a, '_> {
 
         scroll_x = scroll_x.min(tc.scroll_offset_x_max.max(tb.cursor_visual_pos().x) - 10);
         scroll_x = scroll_x.max(0);
-        scroll_y = scroll_y.clamp(0, tb.visual_line_count() - 1);
+        scroll_y = scroll_y.clamp(0, tc.scroll_max_y(tb.visual_line_count()));
 
         if tb.is_word_wrap_enabled() {
             scroll_x = 0;
