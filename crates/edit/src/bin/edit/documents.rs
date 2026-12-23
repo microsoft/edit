@@ -6,9 +6,10 @@ use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
-use edit::buffer::{RcTextBuffer, TextBuffer};
+use edit::buffer::TextBuffer;
 use edit::helpers::{CoordType, Point};
 use edit::lsh::{FILE_ASSOCIATIONS, Language, process_file_associations};
+use edit::tui::{RcTextBufferView, TextBufferView};
 use edit::{path, sys};
 
 use crate::apperr;
@@ -16,7 +17,7 @@ use crate::settings::Settings;
 use crate::state::DisplayablePathBuf;
 
 pub struct Document {
-    pub buffer: RcTextBuffer,
+    pub view: RcTextBufferView,
     pub path: Option<PathBuf>,
     pub dir: Option<DisplayablePathBuf>,
     pub filename: String,
@@ -31,7 +32,7 @@ impl Document {
         let mut file = DocumentManager::open_for_writing(path)?;
 
         {
-            let mut tb = self.buffer.borrow_mut();
+            let mut tb = self.view.buffer.borrow_mut();
             tb.write_file(&mut file)?;
         }
 
@@ -51,7 +52,7 @@ impl Document {
         let mut file = DocumentManager::open_for_reading(path)?;
 
         {
-            let mut tb = self.buffer.borrow_mut();
+            let mut tb = self.view.buffer.borrow_mut();
             tb.read_file(&mut file, encoding)?;
         }
 
@@ -70,7 +71,11 @@ impl Document {
         self.dir = Some(DisplayablePathBuf::from_path(dir));
         self.path = Some(path);
 
-        self.buffer.borrow_mut().set_ruler(if self.filename == "COMMIT_EDITMSG" { 72 } else { 0 });
+        self.view.buffer.borrow_mut().set_ruler(if self.filename == "COMMIT_EDITMSG" {
+            72
+        } else {
+            0
+        });
         self.update_language();
     }
 
@@ -85,7 +90,7 @@ impl Document {
     }
 
     fn update_language(&mut self) {
-        self.buffer.borrow_mut().set_language(self.get_language());
+        self.view.buffer.borrow_mut().set_language(self.get_language());
     }
 
     fn get_language(&self) -> Option<&'static Language> {
@@ -110,7 +115,7 @@ impl Document {
     /// A negative line counts backwards from the end
     /// of the document, e.g. -1 is the last line.
     pub fn cursor_move_to_goto(&self, goto: Point) {
-        let mut tb = self.buffer.borrow_mut();
+        let mut tb = self.view.buffer.borrow_mut();
         let x = goto.x.saturating_sub(1);
         let y = if goto.y < 0 {
             tb.logical_line_count().saturating_add(goto.y)
@@ -179,9 +184,8 @@ impl DocumentManager {
     }
 
     pub fn add_untitled(&mut self) -> apperr::Result<&mut Document> {
-        let buffer = Self::create_buffer()?;
         let mut doc = Document {
-            buffer,
+            view: Self::create_view()?,
             path: None,
             dir: Default::default(),
             filename: Default::default(),
@@ -224,16 +228,13 @@ impl DocumentManager {
             return Ok(doc);
         }
 
-        let buffer = Self::create_buffer()?;
-        {
-            if let Some(file) = &mut file {
-                let mut tb = buffer.borrow_mut();
-                tb.read_file(file, None)?;
-            }
+        let view = Self::create_view()?;
+        if let Some(file) = &mut file {
+            view.buffer.borrow_mut().read_file(file, None)?;
         }
 
         let mut doc = Document {
-            buffer,
+            view,
             path: None,
             dir: None,
             filename: Default::default(),
@@ -246,7 +247,7 @@ impl DocumentManager {
         if let Some(active) = self.active()
             && active.path.is_none()
             && active.file_id.is_none()
-            && !active.buffer.borrow().is_dirty()
+            && !active.view.buffer.borrow().is_dirty()
         {
             // If the current document is a pristine Untitled document with no
             // name and no ID, replace it with the new document.
@@ -259,7 +260,7 @@ impl DocumentManager {
 
     pub fn reflow_all(&self) {
         for doc in &self.list {
-            let mut tb = doc.buffer.borrow_mut();
+            let mut tb = doc.view.buffer.borrow_mut();
             tb.reflow();
         }
     }
@@ -282,7 +283,7 @@ impl DocumentManager {
         File::create(path).map_err(apperr::Error::from)
     }
 
-    fn create_buffer() -> apperr::Result<RcTextBuffer> {
+    fn create_view() -> apperr::Result<RcTextBufferView> {
         let buffer = TextBuffer::new_rc(false)?;
         {
             let mut tb = buffer.borrow_mut();
@@ -290,7 +291,9 @@ impl DocumentManager {
             tb.set_margin_enabled(true);
             tb.set_line_highlight_enabled(true);
         }
-        Ok(buffer)
+        let view = TextBufferView::new_rc(buffer);
+        view.set_scroll_beyond_last_line(Settings::borrow().scroll_beyond_last_line);
+        Ok(view)
     }
 }
 

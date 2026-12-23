@@ -11,6 +11,7 @@ use crate::apperr;
 pub struct Settings {
     pub path: PathBuf,
     pub file_associations: Vec<(String, &'static Language)>,
+    pub scroll_beyond_last_line: bool,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -27,7 +28,11 @@ impl Settings {
     }
 
     const fn new() -> Self {
-        Settings { path: PathBuf::new(), file_associations: Vec::new() }
+        Settings {
+            path: PathBuf::new(),
+            file_associations: Vec::new(),
+            scroll_beyond_last_line: true,
+        }
     }
 
     pub fn borrow() -> Ref<'static, Settings> {
@@ -79,6 +84,12 @@ impl Settings {
 
                 self.file_associations.push((key.to_string(), language));
             }
+        }
+
+        if let Some(value) = root.get("editor.scrollBeyondLastLine") {
+            self.scroll_beyond_last_line = value
+                .as_bool()
+                .ok_or(apperr::Error::SettingsInvalid("editor.scrollBeyondLastLine"))?;
         }
 
         Ok(())

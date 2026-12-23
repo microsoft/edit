@@ -1,0 +1,69 @@
+#[display_name = "GNU Make"]
+#[path = "**/Makefile"]
+#[path = "**/GNUmakefile"]
+#[path = "**/Makefile.*"]
+#[path = "**/GNUmakefile.*"]
+#[path = "**/*.mk"]
+#[path = "**/*.mak"]
+#[path = "**/*.make"]
+pub fn makefile() {
+    if /\t/ {
+        shellscript();
+        return;
+    }
+
+    if /\s+/ { yield other; }
+
+    if /(?:ifeq|ifneq|ifdef|ifndef|else|endif)\>/ {
+        yield keyword.control;
+    } else if /(?:-|s)?include\>/ {
+        yield keyword.preprocessor;
+    } else if /(?:define|endef|export|unexport|override)\>/ {
+        yield keyword.other;
+    } else if /([\w.-]+)\s*(?::+|[?+!])?=/ {
+        yield $1 as variable;
+        yield keyword.other;
+    } else if /([^:=#]+)::?/ {
+        yield $1 as method;
+        yield keyword.other;
+        until /$/ {
+            yield other;
+            if /;/ {
+                yield keyword.other;
+                shellscript();
+                return;
+            } else if /\|/ {
+                yield keyword.other;
+            } else if /[^\s$\\#;|]+/ {
+                yield string;
+            } else {
+                make_token();
+            }
+            yield other;
+        }
+        return;
+    }
+
+    until /$/ {
+        yield other;
+
+        make_token();
+        yield other;
+    }
+}
+
+fn make_token() {
+    if /\\./ {
+    } else if /\\$/ {
+        await input;
+    } else if /#/ {
+        until /$/ {
+            if /\\./ {}
+            else if /\\$/ { yield comment; await input; }
+            else if /[^\\]+/ {}
+        }
+        yield comment;
+    } else if /\$(?:\([^)]*\)|\{[^}]*\}|[^\s])/ {
+        yield variable;
+    }
+}

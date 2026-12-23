@@ -99,7 +99,6 @@ Additionally, this project assumes that the ICU exports symbols without `_` pref
 If your installation uses versioned exports, please set:
 * `EDIT_CFG_ICU_CPP_EXPORTS`:
   If set to `true`, it'll look for C++ symbols such as `_u_errorName`.
-  Enabled by default on macOS.
 * `EDIT_CFG_ICU_RENAMING_VERSION`:
   If set to a version number, such as `76`, it'll look for symbols such as `u_errorName_76`.
 
