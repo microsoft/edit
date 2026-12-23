@@ -219,35 +219,29 @@ pub mod kbmod {
     pub const CTRL_ALT_SHIFT: InputKeyMod = InputKeyMod::new(0x07000000);
 }
 
-/// Mouse input state. Up/Down, Left/Right, etc.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum InputMouseState {
-    #[default]
-    None,
-
-    // These 3 carry their state between frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
     Left,
     Middle,
     Right,
+}
 
-    // These 2 get reset to None on the next frame.
-    Release,
-    Scroll,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseEvent {
+    Press(MouseButton),
+    Release(MouseButton),
+    Move,
+    Scroll(Point),
 }
 
 /// Mouse input.
 #[derive(Clone, Copy)]
 pub struct InputMouse {
-    /// The state of the mouse.Up/Down, Left/Right, etc.
-    pub state: InputMouseState,
+    pub event: MouseEvent,
     /// Any keyboard modifiers that are held down.
     pub modifiers: InputKeyMod,
     /// Position of the mouse in the viewport.
     pub position: Point,
-    /// Scroll delta.
-    pub scroll: Point,
-    /// Whether the mouse is being dragged with a button held down.
-    pub drag: bool,
 }
 
 /// Primary result type of the parser.
@@ -272,6 +266,7 @@ pub struct Parser {
     x10_mouse_want: bool,
     x10_mouse_buf: [char; 3],
     x10_mouse_len: usize,
+    x10_last_button: Option<u16>,
 }
 
 impl Parser {
@@ -285,6 +280,7 @@ impl Parser {
             x10_mouse_want: false,
             x10_mouse_buf: ['\0'; 3],
             x10_mouse_len: 0,
+            x10_last_button: None,
         }
     }
 
@@ -314,7 +310,11 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
             }
 
             if self.parser.x10_mouse_want {
-                return self.parse_x10_mouse_coordinates();
+                let event = self.parse_x10_mouse_coordinates();
+                if event.is_some() || self.stream.done() {
+                    return event;
+                }
+                continue;
             }
 
             const KEYPAD_LUT: [u8; 8] = [
@@ -440,10 +440,12 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                             }
                         }
                         'm' | 'M' if csi.private_byte == '<' => {
-                            return Self::parse_xterm_mouse(
+                            if let Some(event) = Self::parse_xterm_mouse(
                                 &csi.params[..csi.param_count],
                                 csi.final_byte,
-                            );
+                            ) {
+                                return Some(event);
+                            }
                         }
                         'M' if csi.param_count == 0 => {
                             self.parser.x10_mouse_want = true;
@@ -498,6 +500,11 @@ impl<'input> Stream<'_, '_, 'input> {
         }
     }
 
+    const MOUSE_SHIFT: u16 = 0x04;
+    const MOUSE_ALT: u16 = 0x08;
+    const MOUSE_CTRL: u16 = 0x10;
+    const MOUSE_MODIFIERS: u16 = Self::MOUSE_SHIFT | Self::MOUSE_ALT | Self::MOUSE_CTRL;
+
     /// Implements the X10 mouse protocol via `CSI M CbCxCy`.
     ///
     /// You want to send numeric mouse coordinates.
@@ -522,6 +529,16 @@ impl<'input> Stream<'_, '_, 'input> {
         self.parser.x10_mouse_want = false;
         self.parser.x10_mouse_len = 0;
 
+        // X10 doesn't identify the released button. Assume it was the last one pressed.
+        match b & !Self::MOUSE_MODIFIERS {
+            button @ 0..=2 => self.parser.x10_last_button = Some(button),
+            3 => {
+                let b = (b & Self::MOUSE_MODIFIERS) | self.parser.x10_last_button?;
+                return Self::parse_xterm_mouse(&[b, x, y], 'm');
+            }
+            _ => {}
+        }
+
         Self::parse_xterm_mouse(&[b, x, y], 'M')
     }
 
@@ -541,53 +558,37 @@ impl<'input> Stream<'_, '_, 'input> {
     }
 
     fn parse_xterm_mouse(params: &[u16], final_byte: char) -> Option<Input<'input>> {
-        const SHIFT: u16 = 0x04;
-        const ALT: u16 = 0x08;
-        const CTRL: u16 = 0x10;
         const MOTION: u16 = 0x20;
         const WHEEL: u16 = 0x40;
-        const MODIFIERS: u16 = SHIFT | ALT | CTRL;
 
         let &[btn, x, y, ..] = params else {
             return None;
         };
 
-        let kind = btn & !MODIFIERS;
-        let x = x as CoordType - 1;
-        let y = y as CoordType - 1;
-        let mut mouse = InputMouse {
-            state: InputMouseState::None,
-            modifiers: kbmod::NONE,
-            position: Point { x, y },
-            scroll: Default::default(),
-            drag: false,
+        let kind = btn & !Self::MOUSE_MODIFIERS;
+        let event = if (WHEEL..WHEEL + 4).contains(&kind) {
+            let mut delta = Point::default();
+            let idx = if (btn & (0x02 | Self::MOUSE_SHIFT)) != 0 { 0 } else { 1 };
+            delta.as_array()[idx] = if (btn & 0x01) != 0 { 1 } else { -1 };
+            MouseEvent::Scroll(delta)
+        } else if (MOTION..MOTION + 4).contains(&kind) {
+            MouseEvent::Move
+        } else {
+            let button = match kind {
+                0 => MouseButton::Left,
+                1 => MouseButton::Middle,
+                2 => MouseButton::Right,
+                _ => return None,
+            };
+            if final_byte == 'm' { MouseEvent::Release(button) } else { MouseEvent::Press(button) }
         };
 
-        if final_byte == 'm' {
-            // M = down, m = release.
-            // I know there's an InputMouseState::Release, but that's because the internals of tui.rs
-            // have leaked into intput.rs. input.rs indicates release by the absence of buttons being
-            // held, which is InputMouseState::None. This makes it more reliable in my opinion.
-        } else if (WHEEL..WHEEL + 0x04).contains(&kind) {
-            let delta = if (btn & 0x01) != 0 { 1 } else { -1 };
-            let idx = if (btn & (0x02 | SHIFT)) != 0 { 0 } else { 1 };
-            mouse.scroll.as_array()[idx] += delta;
-            mouse.state = InputMouseState::Scroll;
-        } else if (kind & !MOTION) < 3 {
-            match kind & 3 {
-                0 => mouse.state = InputMouseState::Left,
-                1 => mouse.state = InputMouseState::Middle,
-                2 => mouse.state = InputMouseState::Right,
-                _ => {}
-            }
-            mouse.drag = (kind & MOTION) != 0;
-        }
+        let mut modifiers = kbmod::NONE;
+        modifiers |= if (btn & Self::MOUSE_SHIFT) != 0 { kbmod::SHIFT } else { kbmod::NONE };
+        modifiers |= if (btn & Self::MOUSE_ALT) != 0 { kbmod::ALT } else { kbmod::NONE };
+        modifiers |= if (btn & Self::MOUSE_CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
 
-        mouse.modifiers = kbmod::NONE;
-        mouse.modifiers |= if (btn & SHIFT) != 0 { kbmod::SHIFT } else { kbmod::NONE };
-        mouse.modifiers |= if (btn & ALT) != 0 { kbmod::ALT } else { kbmod::NONE };
-        mouse.modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
-
-        Some(Input::Mouse(mouse))
+        let position = Point { x: x as CoordType - 1, y: y as CoordType - 1 };
+        Some(Input::Mouse(InputMouse { event, modifiers, position }))
     }
 }

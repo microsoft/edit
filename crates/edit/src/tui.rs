@@ -157,7 +157,7 @@ use crate::document::WriteableDocument;
 use crate::framebuffer::{Attributes, Framebuffer, INDEXED_COLORS_COUNT, IndexedColor};
 use crate::hash::*;
 use crate::helpers::*;
-use crate::input::{InputKeyMod, kbmod, vk};
+use crate::input::{InputKeyMod, MouseButton, MouseEvent, kbmod, vk};
 use crate::oklab::StraightRgba;
 use crate::{input, simd, unicode};
 
@@ -168,7 +168,14 @@ const KBMOD_FOR_WORD_NAV: InputKeyMod =
 
 type Input<'input> = input::Input<'input>;
 type InputKey = input::InputKey;
-type InputMouseState = input::InputMouseState;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MouseState {
+    Idle,
+    Pressed(MouseButton),
+    Held(MouseButton),
+    Released,
+}
 
 /// A text buffer and the viewport used to display it.
 pub struct TextBufferView {
@@ -371,8 +378,8 @@ pub struct Tui {
     /// Timestamp of the last mouse up event.
     /// Used for tracking double/triple clicks.
     mouse_up_timestamp: std::time::Instant,
-    /// The current mouse state.
-    mouse_state: InputMouseState,
+    /// The first button pressed owns the gesture until it's released.
+    mouse_state: MouseState,
     /// Whether the mouse is currently being dragged.
     mouse_is_drag: bool,
     /// The number of clicks that have happened in a row.
@@ -444,7 +451,7 @@ impl Tui {
             mouse_down_position: Point::MIN,
             left_mouse_down_target: 0,
             mouse_up_timestamp: std::time::Instant::now(),
-            mouse_state: InputMouseState::None,
+            mouse_state: MouseState::Idle,
             mouse_is_drag: false,
             mouse_click_counter: 0,
             mouse_hover_node_path: Vec::with_capacity(16),
@@ -563,15 +570,17 @@ impl Tui {
         mem::swap(&mut self.arena_prev, &mut self.arena_next);
         unsafe { self.arena_next.reset(0) };
 
-        // In the input handler below we transformed a mouse up into a release event.
-        // Now, a frame later, we must reset it back to none, to stop it from triggering things.
-        // Same for Scroll events.
-        if self.mouse_state > InputMouseState::Right {
-            self.mouse_down_position = Point::MIN;
-            self.mouse_down_node_path.clear();
-            self.left_mouse_down_target = 0;
-            self.mouse_state = InputMouseState::None;
-            self.mouse_is_drag = false;
+        // Pressed and Released each last one frame, even if the next frame has no input.
+        match self.mouse_state {
+            MouseState::Pressed(button) => self.mouse_state = MouseState::Held(button),
+            MouseState::Released => {
+                self.mouse_down_position = Point::MIN;
+                self.mouse_down_node_path.clear();
+                self.left_mouse_down_target = 0;
+                self.mouse_state = MouseState::Idle;
+                self.mouse_is_drag = false;
+            }
+            _ => {}
         }
 
         let now = std::time::Instant::now();
@@ -579,13 +588,12 @@ impl Tui {
         let mut input_keyboard = None;
         let mut input_mouse_modifiers = kbmod::NONE;
         let mut input_mouse_click = 0;
-        let mut input_mouse_down = false;
         let mut input_scroll_delta = Point { x: 0, y: 0 };
         // `input_consumed` should be `true` if we're in the settling phase which is indicated by
         // `self.needs_settling() == true`. However, there's a possibility for it being true from
         // a previous frame, and we do have fresh new input. In that case want `input_consumed`
         // to be false of course which is ensured by checking for `input.is_none()`.
-        let input_consumed = self.needs_settling() && input.is_none();
+        let mut input_consumed = self.needs_settling() && input.is_none();
 
         if self.scroll_to_focused() {
             self.needs_more_settling();
@@ -620,28 +628,42 @@ impl Tui {
                 input_keyboard = Some(keyboard);
             }
             Some(Input::Mouse(mouse)) => {
-                let mut next_state = mouse.state;
-                let next_position = mouse.position;
-                let mut next_scroll = mouse.scroll;
-                let mouse_down = self.mouse_state == InputMouseState::None
-                    && next_state != InputMouseState::None;
-                input_mouse_down = mouse_down;
-                let mouse_up = self.mouse_state != InputMouseState::None
-                    && next_state == InputMouseState::None;
-                let is_scroll = next_scroll != Point::default();
-                let is_drag = self.mouse_state == InputMouseState::Left
-                    && next_state == InputMouseState::Left
-                    && next_position != self.mouse_position;
+                match (self.mouse_state, mouse.event) {
+                    (MouseState::Idle, MouseEvent::Press(button)) => {
+                        self.mouse_state = MouseState::Pressed(button);
+                    }
+                    (MouseState::Held(button), MouseEvent::Release(released))
+                        if button == released =>
+                    {
+                        self.mouse_state = MouseState::Released;
+                    }
+                    (_, MouseEvent::Press(_) | MouseEvent::Release(_)) => input_consumed = true,
+                    (MouseState::Held(MouseButton::Left), MouseEvent::Move) => {
+                        self.mouse_is_drag |= mouse.position != self.mouse_down_position;
+                    }
+                    (_, MouseEvent::Move) => {}
+                    (_, MouseEvent::Scroll(mut delta)) => {
+                        delta.x *= 7;
+                        delta.y *= 3;
+                        if mouse.modifiers.contains(kbmod::ALT) {
+                            delta.x *= 5;
+                            delta.y *= 5;
+                        }
+                        input_scroll_delta = delta;
+                    }
+                }
 
-                let mut hovered_node = None; // Needed for `mouse_down`
-                let mut focused_node = None; // Needed for `mouse_down` and `is_click`
+                input_mouse_modifiers = mouse.modifiers;
+                self.mouse_position = mouse.position;
+                let mut hovered_node = None;
+                let mut focused_node = None;
                 // Roots (aka windows) are ordered in Z order, so we iterate
                 // them in reverse order, from topmost to bottommost.
                 for root in self.prev_tree.iterate_roots_rev() {
                     // Find the node that contains the cursor.
                     Tree::visit_all(root, root, true, |node| {
                         let n = node.borrow();
-                        if !n.outer_clipped.contains(next_position) {
+                        if !n.outer_clipped.contains(mouse.position) {
                             // Skip the entire sub-tree, because it doesn't contain the cursor.
                             return VisitControl::SkipChildren;
                         }
@@ -667,23 +689,12 @@ impl Tui {
 
                 Self::build_node_path(hovered_node, &mut self.mouse_hover_node_path);
 
-                if is_scroll {
-                    next_state = self.mouse_state;
-                    next_scroll.x *= 7;
-                    next_scroll.y *= 3;
-                    if mouse.modifiers.contains(kbmod::ALT) {
-                        next_scroll.x *= 5;
-                        next_scroll.y *= 5;
-                    }
-                } else if is_drag {
-                    self.mouse_is_drag = true;
-                } else if mouse_down {
-                    // Transition from no mouse input to some mouse input --> Record the mouse down position.
+                if let MouseState::Pressed(button) = self.mouse_state {
                     self.mouse_down_node_path.replace_range(.., &self.mouse_hover_node_path);
 
                     // On left-mouse-down we change focus.
                     let mut target = 0;
-                    if next_state == InputMouseState::Left {
+                    if button == MouseButton::Left {
                         target = focused_node.map_or(0, |n| n.borrow().id);
                         Self::build_node_path(focused_node, &mut self.focused_node_path);
                         self.needs_more_settling(); // See `needs_more_settling()`.
@@ -693,7 +704,7 @@ impl Tui {
                     // unlike the first initial click, which is triggered on mouse-up.
                     if self.mouse_click_counter != 0 {
                         if self.first_click_target != target
-                            || self.first_click_position != next_position
+                            || self.first_click_position != mouse.position
                             || (now - self.mouse_up_timestamp)
                                 > std::time::Duration::from_millis(500)
                         {
@@ -710,11 +721,8 @@ impl Tui {
 
                     // Gets reset at the start of this function.
                     self.left_mouse_down_target = target;
-                    self.mouse_down_position = next_position;
-                } else if mouse_up {
-                    // Transition from some mouse input to no mouse input --> The mouse button was released.
-                    next_state = InputMouseState::Release;
-
+                    self.mouse_down_position = mouse.position;
+                } else if self.mouse_state == MouseState::Released {
                     let target = focused_node.map_or(0, |n| n.borrow().id);
 
                     if self.left_mouse_down_target == 0 || self.left_mouse_down_target != target {
@@ -733,11 +741,6 @@ impl Tui {
 
                     self.mouse_up_timestamp = now;
                 }
-
-                input_mouse_modifiers = mouse.modifiers;
-                input_scroll_delta = next_scroll;
-                self.mouse_position = next_position;
-                self.mouse_state = next_state;
             }
         }
 
@@ -759,7 +762,6 @@ impl Tui {
             input_keyboard,
             input_mouse_modifiers,
             input_mouse_click,
-            input_mouse_down,
             input_scroll_delta,
             input_consumed,
 
@@ -1431,7 +1433,6 @@ pub struct Context<'a, 'input> {
     input_keyboard: Option<InputKey>,
     input_mouse_modifiers: InputKeyMod,
     input_mouse_click: CoordType,
-    input_mouse_down: bool,
     /// By how much the mouse wheel was scrolled since the last frame.
     input_scroll_delta: Point,
     input_consumed: bool,
@@ -2323,8 +2324,7 @@ impl<'a> Context<'a, '_> {
             tc.scroll_offset.y += self.input_scroll_delta.y;
             self.set_input_consumed();
             return make_cursor_visible;
-        } else if self.tui.mouse_state != InputMouseState::None
-            && self.tui.is_node_focused(node_prev.id)
+        } else if self.tui.mouse_state != MouseState::Idle && self.tui.is_node_focused(node_prev.id)
         {
             let mouse = self.tui.mouse_position;
             let inner = node_prev.inner;
@@ -2353,14 +2353,65 @@ impl<'a> Context<'a, '_> {
                 y: mouse.y - inner.top + tc.scroll_offset.y,
             };
 
-            if self.tui.mouse_state == InputMouseState::Release
-                || (self.input_mouse_down && self.input_mouse_click < 2)
-            {
-                content.selection_drag = None;
-            }
-
             if select_rect.contains(self.tui.mouse_down_position) {
-                if self.tui.mouse_is_drag {
+                if self.tui.mouse_state == MouseState::Pressed(MouseButton::Left) {
+                    content.selection_drag = None;
+                    if !text_rect.contains(self.tui.mouse_down_position) {
+                        let y = if tb.is_word_wrap_enabled() {
+                            tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
+                            tb.cursor_logical_pos().y
+                        } else {
+                            pos.y
+                        };
+                        tb.cursor_move_to_logical(Point { x: 0, y });
+                        tb.selection_update_logical(Point { x: 0, y: y + 1 });
+                    } else {
+                        match self.input_mouse_click {
+                            5.. => {}
+                            4 => tb.select_all(),
+                            3 => {
+                                tb.select_line();
+                                let selection = tb.selection_range().map_or_else(
+                                    || {
+                                        let pos = tb.cursor_logical_pos();
+                                        (pos, pos)
+                                    },
+                                    |(start, end)| (start.logical_pos, end.logical_pos),
+                                );
+                                content.selection_drag = Some((
+                                    MouseSelectionGranularity::Line,
+                                    selection.0,
+                                    selection.1,
+                                ));
+                            }
+                            2 => {
+                                tb.select_word();
+                                let selection = tb.selection_range().map_or_else(
+                                    || {
+                                        let pos = tb.cursor_logical_pos();
+                                        (pos, pos)
+                                    },
+                                    |(start, end)| (start.logical_pos, end.logical_pos),
+                                );
+                                content.selection_drag = Some((
+                                    MouseSelectionGranularity::Word,
+                                    selection.0,
+                                    selection.1,
+                                ));
+                            }
+                            _ => {
+                                if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
+                                    // TODO: Untested because Windows Terminal surprisingly doesn't support Shift+Click.
+                                    tb.selection_update_visual(pos);
+                                } else {
+                                    tb.cursor_move_to_visual(pos);
+                                }
+                                tc.preferred_column = tb.cursor_visual_pos().x;
+                                make_cursor_visible = true;
+                            }
+                        }
+                    }
+                } else if self.tui.mouse_is_drag {
                     match content.selection_drag {
                         Some((MouseSelectionGranularity::Word, start, end)) => {
                             tb.selection_update_word_visual(pos, (start, end));
@@ -2413,65 +2464,14 @@ impl<'a> Context<'a, '_> {
                             self.tui.read_timeout = time::Duration::from_millis(25);
                         }
                     }
-                } else if !text_rect.contains(self.tui.mouse_down_position) {
-                    if self.tui.mouse_state == InputMouseState::Left {
-                        let y = if tb.is_word_wrap_enabled() {
-                            tb.cursor_move_to_visual(Point { x: 0, y: pos.y });
-                            tb.cursor_logical_pos().y
-                        } else {
-                            pos.y
-                        };
-                        tb.cursor_move_to_logical(Point { x: 0, y });
-                        tb.selection_update_logical(Point { x: 0, y: y + 1 });
-                    }
-                } else {
-                    match self.input_mouse_click {
-                        5.. => content.selection_drag = None,
-                        4 => {
-                            content.selection_drag = None;
-                            tb.select_all();
-                        }
-                        3 => {
-                            tb.select_line();
-                            let selection = tb.selection_range().map_or_else(
-                                || {
-                                    let pos = tb.cursor_logical_pos();
-                                    (pos, pos)
-                                },
-                                |(start, end)| (start.logical_pos, end.logical_pos),
-                            );
-                            content.selection_drag =
-                                Some((MouseSelectionGranularity::Line, selection.0, selection.1));
-                        }
-                        2 => {
-                            tb.select_word();
-                            let selection = tb.selection_range().map_or_else(
-                                || {
-                                    let pos = tb.cursor_logical_pos();
-                                    (pos, pos)
-                                },
-                                |(start, end)| (start.logical_pos, end.logical_pos),
-                            );
-                            content.selection_drag =
-                                Some((MouseSelectionGranularity::Word, selection.0, selection.1));
-                        }
-                        _ => match self.tui.mouse_state {
-                            InputMouseState::Left => {
-                                if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
-                                    // TODO: Untested because Windows Terminal surprisingly doesn't support Shift+Click.
-                                    tb.selection_update_visual(pos);
-                                } else {
-                                    tb.cursor_move_to_visual(pos);
-                                }
-                                tc.preferred_column = tb.cursor_visual_pos().x;
-                                make_cursor_visible = true;
-                            }
-                            _ => return false,
-                        },
-                    }
+                }
+
+                // The release event can also be the final drag update.
+                if self.tui.mouse_state == MouseState::Released {
+                    content.selection_drag = None;
                 }
             } else if track_rect.contains(self.tui.mouse_down_position) {
-                if self.tui.mouse_state == InputMouseState::Release {
+                if self.tui.mouse_state == MouseState::Released {
                     content.scroll_offset_y_drag_start = CoordType::MIN;
                 } else if self.tui.mouse_is_drag {
                     if content.scroll_offset_y_drag_start == CoordType::MIN {
@@ -3006,9 +3006,9 @@ impl<'a> Context<'a, '_> {
                 sc.scroll_offset.x += self.input_scroll_delta.x;
                 sc.scroll_offset.y += self.input_scroll_delta.y;
                 self.set_input_consumed();
-            } else if self.tui.mouse_state != InputMouseState::None {
+            } else if self.tui.mouse_state != MouseState::Idle {
                 match self.tui.mouse_state {
-                    InputMouseState::Left if self.tui.mouse_is_drag => {
+                    MouseState::Held(MouseButton::Left) if self.tui.mouse_is_drag => {
                         // We don't need to look up the previous track node,
                         // since it has a fixed size based on the container size.
                         let track_rect = Rect {
@@ -3040,7 +3040,7 @@ impl<'a> Context<'a, '_> {
                             self.set_input_consumed();
                         }
                     }
-                    InputMouseState::Release => {
+                    MouseState::Released => {
                         sc.scroll_offset_y_drag_start = CoordType::MIN;
                     }
                     _ => {}
@@ -3322,7 +3322,10 @@ impl<'a> Context<'a, '_> {
         if contains_focus || keyboard_focus {
             // Arming this only while no button is held keeps the press
             // that opened the menu from closing it again right away.
-            if self.tui.mouse_state != InputMouseState::Left {
+            if !matches!(
+                self.tui.mouse_state,
+                MouseState::Pressed(MouseButton::Left) | MouseState::Held(MouseButton::Left)
+            ) {
                 self.tui.menubar_toggle_id = button_id;
             }
 
@@ -4208,6 +4211,92 @@ impl<'a> Node<'a> {
                     child.layout_children(clip);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::input::MouseButton::{Left, Right};
+    use crate::input::MouseEvent::{Move, Press, Release};
+    use crate::vt;
+
+    #[test]
+    fn test_mouse_capture() {
+        use MouseState::*;
+
+        let mut vt = vt::Parser::new();
+        let mut parser = input::Parser::new();
+        let mut tui = Tui::new().unwrap();
+        for (report, state, dragging) in [
+            ("\x1b[<0;1;1M", Pressed(Left), false),
+            ("\x1b[<32;2;1M", Held(Left), true),
+            ("\x1b[<2;2;1M", Held(Left), true),
+            ("\x1b[<64;2;1M", Held(Left), true),
+            ("\x1b[<2;2;1m", Held(Left), true),
+            ("\x1b[<0;2;1m", Released, true),
+            ("\x1b[<2;2;1M", Pressed(Right), false),
+            ("\x1b[<0;2;1M", Held(Right), false),
+            ("\x1b[<32;3;1M", Held(Right), false),
+            ("\x1b[<0;2;1m", Held(Right), false),
+            ("\x1b[<2;3;1m", Released, false),
+            // X10 releases don't specify a button.
+            ("\x1b[M !!", Pressed(Left), false),
+            ("\x1b[M#!!", Released, false),
+            ("\x1b[M\"!!", Pressed(Right), false),
+            ("\x1b[M#!!", Released, false),
+        ] {
+            let input = parser.parse(vt.parse(report)).next().unwrap();
+            tui.create_context(Some(input));
+            assert_eq!(tui.mouse_state, state, "{report:?}");
+            assert_eq!(tui.mouse_is_drag, dragging, "{report:?}");
+        }
+        tui.create_context(None);
+        assert_eq!(tui.mouse_state, Idle);
+    }
+
+    #[test]
+    fn test_drag_selection_on_release() {
+        for (clicks, target, expected) in [
+            (1, Point { x: 9, y: 0 }, "wo t"),
+            (2, Point { x: 9, y: 0 }, "two three"),
+            (3, Point { x: 2, y: 1 }, "one two three\nfour five"),
+        ] {
+            let mut tui = Tui::new().unwrap();
+            let buf = TextBuffer::new_rc(true).unwrap();
+            buf.borrow_mut().set_crlf(false);
+            buf.borrow_mut().write_raw(b"one two three\nfour five");
+            let view = TextBufferView::new_rc(buf.clone());
+
+            let size = tui.size();
+            let draw = |mut ctx: Context| {
+                ctx.textarea("textarea", view.clone());
+                ctx.attr_intrinsic_size(size);
+            };
+            let mut send = |input| {
+                draw(tui.create_context(Some(input)));
+                while tui.needs_settling() {
+                    draw(tui.create_context(None));
+                }
+            };
+            send(Input::Resize(size));
+            let mut mouse = |event, position| {
+                send(Input::Mouse(input::InputMouse { event, position, modifiers: kbmod::NONE }));
+            };
+
+            let start = Point { x: 5, y: 0 };
+            for _ in 1..clicks {
+                mouse(Press(Left), start);
+                mouse(Release(Left), start);
+            }
+            mouse(Press(Left), start);
+            mouse(Move, target);
+            mouse(Release(Left), target);
+            assert_eq!(
+                buf.borrow_mut().extract_user_selection(false).unwrap(),
+                expected.as_bytes()
+            );
         }
     }
 }
