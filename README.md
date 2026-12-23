@@ -47,12 +47,15 @@ brew install msedit
 ## Settings
 
 Edit is configured via a `settings.json` file, similar to VS Code.
-You can open via File > Preferences.
+You can open it via File > Preferences.
 Changes take effect the next time Edit is started.
 
 ```jsonc
 {
-    // Controls whether the editor automatically adjust the indentation when users type.
+    // Controls whether the editor will scroll beyond the last line. (default: true)
+    "editor.scrollBeyondLastLine": true,
+
+    // Controls whether the editor automatically adjusts the indentation when users type.
     // - "none": The editor will not insert indentation automatically.
     // - "keep": The editor will keep the current line's indentation. (default)
     "editor.autoIndent": "keep",
@@ -64,7 +67,7 @@ Changes take effect the next time Edit is started.
     // Patterns will match on the path of a file if they contain a `/`
     // and otherwise will match only the name of the file.
     "files.associations": {
-        "*.foo": "text", // "text" allows you to disable highlighting
+        "*.foo": "plaintext", // "plaintext" allows you to disable highlighting
         "*.bar": "markdown",
         "**/config/*.conf": "properties"
     }
