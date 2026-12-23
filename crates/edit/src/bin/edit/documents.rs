@@ -286,7 +286,10 @@ impl DocumentManager {
     fn create_view() -> apperr::Result<RcTextBufferView> {
         let buffer = TextBuffer::new_rc(false)?;
         {
+            let settings = Settings::borrow();
             let mut tb = buffer.borrow_mut();
+            tb.set_auto_indent(settings.auto_indent);
+            tb.set_trim_auto_whitespace(settings.trim_auto_whitespace);
             tb.set_insert_final_newline(!cfg!(windows)); // As mandated by POSIX.
             tb.set_margin_enabled(true);
             tb.set_line_highlight_enabled(true);

@@ -10,6 +10,8 @@ use crate::apperr;
 
 pub struct Settings {
     pub path: PathBuf,
+    pub auto_indent: bool,
+    pub trim_auto_whitespace: bool,
     pub file_associations: Vec<(String, &'static Language)>,
     pub scroll_beyond_last_line: bool,
 }
@@ -30,6 +32,8 @@ impl Settings {
     const fn new() -> Self {
         Settings {
             path: PathBuf::new(),
+            auto_indent: true,
+            trim_auto_whitespace: true,
             file_associations: Vec::new(),
             scroll_beyond_last_line: true,
         }
@@ -68,6 +72,19 @@ impl Settings {
         let Some(root) = json.as_object() else {
             return Err(apperr::Error::SettingsInvalid("Non-object root"));
         };
+
+        if let Some(value) = root.get("editor.autoIndent") {
+            self.auto_indent = match value.as_str() {
+                Some("keep") => true,
+                Some("none") => false,
+                _ => return Err(apperr::Error::SettingsInvalid("editor.autoIndent")),
+            };
+        }
+        if let Some(value) = root.get("editor.trimAutoWhitespace") {
+            self.trim_auto_whitespace = value
+                .as_bool()
+                .ok_or(apperr::Error::SettingsInvalid("editor.trimAutoWhitespace"))?;
+        }
 
         if let Some(f) = root.get_object("files.associations") {
             for &(mut key, ref value) in f.iter() {
