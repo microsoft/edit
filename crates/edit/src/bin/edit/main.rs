@@ -295,6 +295,7 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
         if let Some(goto) = goto {
             doc.cursor_move_to_goto(*goto);
         }
+        Settings::record_recent_file(p);
     }
 
     if dir.is_none()

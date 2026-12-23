@@ -15,6 +15,7 @@ use edit::tui::*;
 use edit::{icu, path};
 
 use crate::localization::*;
+use crate::settings::Settings;
 use crate::state::*;
 
 pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
@@ -28,18 +29,26 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
         }
     }
 
+    let opening_file = state.wants_file_picker == StateFilePicker::Open;
     let width = (ctx.size().width - 20).max(10);
-    let height = (ctx.size().height - 10).max(10);
+    let mut height = (ctx.size().height - 10).max(10);
+    let mut recent_height = 0;
+    if opening_file {
+        // The Open dialog additionally lists recent files below the directory listing.
+        height = (ctx.size().height - 4).max(12);
+        recent_height = (height / 3).clamp(1, 5);
+    }
+    // -1 for the label (top)
+    // -1 for the label (bottom)
+    // -1 for the editline (bottom)
+    // -3 for the recent files label and border (if any)
+    let directory_height = height - 3 - if opening_file { recent_height + 3 } else { 0 };
     let mut doit = None;
     let mut done = false;
 
     ctx.modal_begin(
         "file-picker",
-        if state.wants_file_picker == StateFilePicker::Open {
-            loc(LocId::FileOpen)
-        } else {
-            loc(LocId::FileSaveAs)
-        },
+        if opening_file { loc(LocId::FileOpen) } else { loc(LocId::FileSaveAs) },
     );
     ctx.attr_intrinsic_size(Size { width, height });
     {
@@ -140,16 +149,7 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
             draw_dialog_saveas_refresh_files(state);
         }
 
-        ctx.scrollarea_begin(
-            "directory",
-            Size {
-                width: 0,
-                // -1 for the label (top)
-                // -1 for the label (bottom)
-                // -1 for the editline (bottom)
-                height: height - 3,
-            },
-        );
+        ctx.scrollarea_begin("directory", Size { width: 0, height: directory_height });
         ctx.attr_background_rgba(ctx.indexed_alpha(IndexedColor::Black, 1, 4));
         {
             ctx.next_block_id_mixin(state.file_picker_pending_dir_revision);
@@ -177,6 +177,32 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
             ctx.list_end();
         }
         ctx.scrollarea_end();
+
+        if opening_file {
+            ctx.label("recent-label", loc(LocId::FileOpenRecentFiles));
+            ctx.attr_padding(Rect::three(1, 1, 0));
+
+            ctx.scrollarea_begin("recent", Size { width: 0, height: recent_height });
+            ctx.attr_border();
+            ctx.attr_background_rgba(ctx.indexed_alpha(IndexedColor::Black, 1, 4));
+            {
+                let settings = Settings::borrow();
+                if settings.recent_files.is_empty() {
+                    ctx.label("empty", loc(LocId::FileOpenRecentEmpty));
+                    ctx.attr_padding(Rect::two(0, 1));
+                } else {
+                    ctx.list_begin("files");
+                    for recent in &settings.recent_files {
+                        if ctx.list_item(false, recent.as_str()) == ListSelection::Activated {
+                            doit = Some(recent.as_path().to_path_buf());
+                        }
+                        ctx.attr_overflow(Overflow::TruncateMiddle);
+                    }
+                    ctx.list_end();
+                }
+            }
+            ctx.scrollarea_end();
+        }
 
         if contains_focus
             && (ctx.consume_shortcut(vk::BACK) || ctx.consume_shortcut(kbmod::ALT | vk::UP))
@@ -253,8 +279,8 @@ pub fn draw_file_picker(ctx: &mut Context, state: &mut State) {
     }
 
     if let Some(path) = doit {
-        let res = if state.wants_file_picker == StateFilePicker::Open {
-            state.documents.add_file_path(&path).map(|_| ())
+        let res = if opening_file {
+            state.documents.add_file_path(&path).map(|_| Settings::record_recent_file(&path))
         } else if let Some(doc) = state.documents.active_mut() {
             doc.save(Some(path))
         } else {
