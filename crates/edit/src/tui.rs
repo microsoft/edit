@@ -579,6 +579,7 @@ impl Tui {
         let mut input_keyboard = None;
         let mut input_mouse_modifiers = kbmod::NONE;
         let mut input_mouse_click = 0;
+        let mut input_mouse_down = false;
         let mut input_scroll_delta = Point { x: 0, y: 0 };
         // `input_consumed` should be `true` if we're in the settling phase which is indicated by
         // `self.needs_settling() == true`. However, there's a possibility for it being true from
@@ -624,6 +625,7 @@ impl Tui {
                 let mut next_scroll = mouse.scroll;
                 let mouse_down = self.mouse_state == InputMouseState::None
                     && next_state != InputMouseState::None;
+                input_mouse_down = mouse_down;
                 let mouse_up = self.mouse_state != InputMouseState::None
                     && next_state == InputMouseState::None;
                 let is_scroll = next_scroll != Point::default();
@@ -757,6 +759,7 @@ impl Tui {
             input_keyboard,
             input_mouse_modifiers,
             input_mouse_click,
+            input_mouse_down,
             input_scroll_delta,
             input_consumed,
 
@@ -1428,6 +1431,7 @@ pub struct Context<'a, 'input> {
     input_keyboard: Option<InputKey>,
     input_mouse_modifiers: InputKeyMod,
     input_mouse_click: CoordType,
+    input_mouse_down: bool,
     /// By how much the mouse wheel was scrolled since the last frame.
     input_scroll_delta: Point,
     input_consumed: bool,
@@ -2222,6 +2226,7 @@ impl<'a> Context<'a, '_> {
         let mut content = TextareaContent {
             view,
             scroll_offset_y_drag_start: CoordType::MIN,
+            selection_drag: None,
             thumb_height: 0,
             single_line,
             has_focus: self.tui.is_node_focused(node.id),
@@ -2238,6 +2243,7 @@ impl<'a> Context<'a, '_> {
             if let NodeContent::Textarea(content_prev) = &node_prev.content {
                 if ptr::eq(view, content_prev.view) {
                     content.scroll_offset_y_drag_start = content_prev.scroll_offset_y_drag_start;
+                    content.selection_drag = content_prev.selection_drag;
                     content.thumb_height = content_prev.thumb_height;
                 }
 
@@ -2347,9 +2353,23 @@ impl<'a> Context<'a, '_> {
                 y: mouse.y - inner.top + tc.scroll_offset.y,
             };
 
+            if self.tui.mouse_state == InputMouseState::Release
+                || (self.input_mouse_down && self.input_mouse_click < 2)
+            {
+                content.selection_drag = None;
+            }
+
             if select_rect.contains(self.tui.mouse_down_position) {
                 if self.tui.mouse_is_drag {
-                    tb.selection_update_visual(pos);
+                    match content.selection_drag {
+                        Some((MouseSelectionGranularity::Word, start, end)) => {
+                            tb.selection_update_word_visual(pos, (start, end));
+                        }
+                        Some((MouseSelectionGranularity::Line, start, end)) => {
+                            tb.selection_update_line_visual(pos, (start, end));
+                        }
+                        None => tb.selection_update_visual(pos),
+                    }
                     tc.preferred_column = tb.cursor_visual_pos().x;
 
                     let height = inner.height();
@@ -2406,10 +2426,35 @@ impl<'a> Context<'a, '_> {
                     }
                 } else {
                     match self.input_mouse_click {
-                        5.. => {}
-                        4 => tb.select_all(),
-                        3 => tb.select_line(),
-                        2 => tb.select_word(),
+                        5.. => content.selection_drag = None,
+                        4 => {
+                            content.selection_drag = None;
+                            tb.select_all();
+                        }
+                        3 => {
+                            tb.select_line();
+                            let selection = tb.selection_range().map_or_else(
+                                || {
+                                    let pos = tb.cursor_logical_pos();
+                                    (pos, pos)
+                                },
+                                |(start, end)| (start.logical_pos, end.logical_pos),
+                            );
+                            content.selection_drag =
+                                Some((MouseSelectionGranularity::Line, selection.0, selection.1));
+                        }
+                        2 => {
+                            tb.select_word();
+                            let selection = tb.selection_range().map_or_else(
+                                || {
+                                    let pos = tb.cursor_logical_pos();
+                                    (pos, pos)
+                                },
+                                |(start, end)| (start.logical_pos, end.logical_pos),
+                            );
+                            content.selection_drag =
+                                Some((MouseSelectionGranularity::Word, selection.0, selection.1));
+                        }
                         _ => match self.tui.mouse_state {
                             InputMouseState::Left => {
                                 if self.input_mouse_modifiers.contains(kbmod::SHIFT) {
@@ -3793,7 +3838,6 @@ struct ListContent<'a> {
     // Points to the Node that holds this ListContent instance, if any>.
     selected_node: Option<&'a NodeCell<'a>>,
 }
-
 /// NOTE: Must not contain items that require drop().
 struct TableContent<'a> {
     columns: BVec<'a, CoordType>,
@@ -3817,12 +3861,19 @@ struct TextContent<'a> {
     overflow: Overflow,
 }
 
+#[derive(Clone, Copy)]
+enum MouseSelectionGranularity {
+    Word,
+    Line,
+}
+
 /// NOTE: Must not contain items that require drop().
 struct TextareaContent<'a> {
     view: &'a TextBufferView,
 
     // Carries over between frames.
     scroll_offset_y_drag_start: CoordType,
+    selection_drag: Option<(MouseSelectionGranularity, Point, Point)>,
     thumb_height: CoordType,
 
     single_line: bool,

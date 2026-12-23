@@ -1099,6 +1099,47 @@ impl TextBuffer {
         ));
     }
 
+    pub(crate) fn selection_update_word_visual(
+        &mut self,
+        visual_pos: Point,
+        initial_selection: (Point, Point),
+    ) {
+        let target = self.cursor_move_to_visual_internal(self.cursor, visual_pos);
+        let Range { start, end } = navigation::word_select(&self.buffer, target.offset);
+        let target_start = self.cursor_move_to_offset_internal(target, start);
+        let target_end = self.cursor_move_to_offset_internal(target_start, end);
+        let initial_start = self.cursor_move_to_logical_internal(self.cursor, initial_selection.0);
+        let initial_end = self.cursor_move_to_logical_internal(self.cursor, initial_selection.1);
+
+        if target_start.offset < initial_start.offset {
+            self.set_cursor_for_selection_from(initial_end, target_start);
+        } else {
+            self.set_cursor_for_selection_from(initial_start, target_end);
+        }
+    }
+
+    pub(crate) fn selection_update_line_visual(
+        &mut self,
+        visual_pos: Point,
+        initial_selection: (Point, Point),
+    ) {
+        let target = self.cursor_move_to_visual_internal(self.cursor, visual_pos);
+        let target_start =
+            self.cursor_move_to_logical_internal(target, Point { x: 0, y: target.logical_pos.y });
+        let target_end = self.cursor_move_to_logical_internal(
+            target_start,
+            Point { x: 0, y: target.logical_pos.y + 1 },
+        );
+        let initial_start = self.cursor_move_to_logical_internal(self.cursor, initial_selection.0);
+        let initial_end = self.cursor_move_to_logical_internal(self.cursor, initial_selection.1);
+
+        if target_start.logical_pos.y < initial_start.logical_pos.y {
+            self.set_cursor_for_selection_from(initial_end, target_start);
+        } else {
+            self.set_cursor_for_selection_from(initial_start, target_end);
+        }
+    }
+
     /// Select the current word.
     pub fn select_word(&mut self) {
         let Range { start, end } = navigation::word_select(&self.buffer, self.cursor.offset);
@@ -1809,6 +1850,16 @@ impl TextBuffer {
 
         let end = self.cursor.logical_pos;
         self.set_selection(if beg == end { None } else { Some(TextBufferSelection { beg, end }) });
+    }
+
+    fn set_cursor_for_selection_from(&mut self, beg: Cursor, end: Cursor) {
+        self.set_cursor_internal(end);
+        self.undo_barrier();
+        self.set_selection(if beg.logical_pos == end.logical_pos {
+            None
+        } else {
+            Some(TextBufferSelection { beg: beg.logical_pos, end: end.logical_pos })
+        });
     }
 
     fn set_cursor_internal(&mut self, cursor: Cursor) {
@@ -3556,6 +3607,57 @@ mod tests {
         assert_eq!(buf.cursor_logical_pos(), cursor.logical_pos, "logical cursor");
         assert_eq!(buf.cursor.visual_pos, cursor.visual_pos, "visual cursor");
         assert_eq!(buf.cursor.column, cursor.column, "cursor column");
+    }
+
+    #[test]
+    fn test_word_drag_selection() {
+        let mut buf = prep_buffer("one two three");
+        buf.cursor_move_to_offset(5);
+        buf.select_word();
+        let initial =
+            buf.selection_range().map(|(start, end)| (start.logical_pos, end.logical_pos)).unwrap();
+
+        buf.selection_update_word_visual(Point { x: 1, y: 0 }, initial);
+        assert_eq!(
+            buf.selection,
+            Some(TextBufferSelection { beg: Point { x: 7, y: 0 }, end: Point { x: 0, y: 0 } })
+        );
+
+        buf.selection_update_word_visual(Point { x: 8, y: 0 }, initial);
+        assert_eq!(
+            buf.selection,
+            Some(TextBufferSelection { beg: Point { x: 4, y: 0 }, end: Point { x: 13, y: 0 } })
+        );
+
+        let mut unicode = prep_buffer("αβ next");
+        unicode.cursor_move_to_visual(Point { x: 0, y: 0 });
+        unicode.select_word();
+        let initial = unicode
+            .selection_range()
+            .map(|(start, end)| (start.logical_pos, end.logical_pos))
+            .unwrap();
+        unicode.selection_update_word_visual(Point { x: 3, y: 0 }, initial);
+        let (start, end) = unicode.selection_range().unwrap();
+        assert_eq!((start.offset, end.offset), (0, "αβ next".len()));
+    }
+
+    #[test]
+    fn test_line_drag_selection() {
+        let mut buf = prep_buffer("first\nmiddle\nlast");
+        buf.cursor_move_to_logical(Point { x: 2, y: 1 });
+        buf.select_line();
+        let initial =
+            buf.selection_range().map(|(start, end)| (start.logical_pos, end.logical_pos)).unwrap();
+
+        buf.selection_update_line_visual(Point { x: 2, y: 0 }, initial);
+        let (start, end) = buf.selection_range().unwrap();
+        assert_eq!((start.offset, end.offset), (0, "first\nmiddle\n".len()));
+        assert_eq!(buf.selection.unwrap().beg, Point { x: 0, y: 2 });
+
+        buf.selection_update_line_visual(Point { x: 2, y: 2 }, initial);
+        let (start, end) = buf.selection_range().unwrap();
+        assert_eq!((start.offset, end.offset), (6, "first\nmiddle\nlast".len()));
+        assert_eq!(buf.selection.unwrap().beg, Point { x: 0, y: 1 });
     }
 
     #[track_caller]
