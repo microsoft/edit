@@ -1,0 +1,7 @@
+[Desktop Entry]
+# Open a file in Microsoft Edit
+Type=Application
+Name=Microsoft Edit
+Name[fr]=Éditeur Microsoft
+Exec=edit %f
+Terminal=true

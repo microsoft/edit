@@ -1,0 +1,75 @@
+#[display_name = "Assembly (GNU)"]
+#[path = "**/*.s"]
+pub fn gas() {
+    until /$/ {
+        if /\s+/ {
+            // Leading whitespace
+        }
+        yield other;
+
+        if /\/\*/ {
+            gas_block_comment();
+            continue;
+        } else if /([\w.$@]+)\s*:/ {
+            yield $1 as method;
+            yield other;
+            continue;
+        }
+
+        if /#\s*/ {
+            if /(?:define|elif|else|endif|error|ifdef|ifndef|if|include|line|pragma|undef|warning)\>/ {
+                yield keyword.preprocessor;
+            } else if /.*/ {
+                yield comment;
+                return;
+            }
+        } else if /([\w.$]+)\s*(?:=|(?i:equ)\>)/ {
+            yield $1 as variable;
+            yield keyword.other;
+        } else if /[.%][\w.]+/ {
+            yield keyword.preprocessor;
+        } else if /[\w.]+/ {
+            yield keyword.other;
+        }
+
+        until /;|$/ {
+            yield other;
+
+            if /[%\\]\w+/ {
+                yield variable;
+            } else if /\/\*/ {
+                gas_block_comment();
+            } else if /"/ {
+                double_quote_string();
+            } else if /'\\?.[\x80-\xBF]*'?/ {
+                yield string;
+            } else if /[$#]?-?(?i:0x[\da-f]+|0b[01]+|\d+(?:[\da-f]*h|(?:\.\d+)?(?:e[+-]?\d+)?))\>/ {
+                yield constant.numeric;
+            } else if /(?:\/\/|#|@\s).*/ {
+                // Check for ARM immediates (#5) before treating # as a comment.
+                yield comment;
+                return;
+            } else if /\d+[bf]\>/ {
+                yield method;
+            } else if /(?i:(?:[xyz]?mm|[abdhqrstvwx])\d+|[re]?(?:[abcd]x|si|di|bp|sp|ip)|[abcd][lh]|lr|pc|fp|ra|zero|xzr|wzr)\>/ {
+                yield variable;
+            } else if /(?i:byte|word|dword|qword|ptr|offset)\>/ {
+                yield storage.type;
+            } else if /[\w.$]+/ {
+                // Consume the entire symbol before looking for another register.
+            }
+
+            yield other;
+        }
+
+        yield other;
+    }
+}
+
+fn gas_block_comment() {
+    until /\*\// {
+        yield comment;
+        await input;
+    }
+    yield comment;
+}

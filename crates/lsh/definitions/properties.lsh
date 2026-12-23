@@ -11,6 +11,7 @@
 // things that VS Code calls "properties" files
 #[path = "**/*.cfg"]
 #[path = "**/*.conf"]
+#[path = "**/*.desktop"]
 #[path = "**/*.directory"]
 #[path = "**/*.editorconfig"]
 #[path = "**/*.properties"]
@@ -32,7 +33,7 @@
 #[path = "**/*.target"]
 #[path = "**/*.timer"]
 pub fn properties() {
-    if /\[[^\[]+\]/ {
+    if /\[[^\]]+\]/ {
         yield meta.header;
     }
 
@@ -41,7 +42,7 @@ pub fn properties() {
 
         if /[;#].*/ {
             yield comment;
-        } else if /([\w.-]+)\s*=\s*[\w.-]*/ {
+        } else if /([\w.-]+(?:\[[\w.@-]+\])?)\s*=\s*[\w.-]*/ {
             yield $1 as variable;
             yield other;
         } else if /'/ {

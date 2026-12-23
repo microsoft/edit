@@ -13,6 +13,7 @@ pub struct Settings {
     pub auto_indent: bool,
     pub trim_auto_whitespace: bool,
     pub file_associations: Vec<(String, &'static Language)>,
+    pub scroll_beyond_last_line: bool,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -34,6 +35,7 @@ impl Settings {
             auto_indent: true,
             trim_auto_whitespace: true,
             file_associations: Vec::new(),
+            scroll_beyond_last_line: true,
         }
     }
 
@@ -99,6 +101,12 @@ impl Settings {
 
                 self.file_associations.push((key.to_string(), language));
             }
+        }
+
+        if let Some(value) = root.get("editor.scrollBeyondLastLine") {
+            self.scroll_beyond_last_line = value
+                .as_bool()
+                .ok_or(apperr::Error::SettingsInvalid("editor.scrollBeyondLastLine"))?;
         }
 
         Ok(())
