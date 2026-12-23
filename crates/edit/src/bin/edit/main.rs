@@ -314,7 +314,7 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
 fn handle_stdin(state: &mut State) -> apperr::Result<()> {
     if let Some(mut file) = sys::reopen_stdin_if_redirected()? {
         let doc = state.documents.add_untitled()?;
-        let mut tb = doc.buffer.borrow_mut();
+        let mut tb = doc.view.buffer.borrow_mut();
         tb.read_file(&mut file, None)?;
         tb.mark_as_dirty();
     } else if state.documents.len() == 0 {
@@ -422,7 +422,7 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
 
 fn draw_handle_wants_exit(_ctx: &mut Context, state: &mut State) {
     while let Some(doc) = state.documents.active() {
-        if doc.buffer.borrow().is_dirty() {
+        if doc.view.buffer.borrow().is_dirty() {
             state.wants_close = true;
             return;
         }
@@ -438,7 +438,7 @@ fn write_terminal_title<'a>(arena: &'a Arena, output: &mut BString<'a>, state: &
     let (filename, dirty) = state
         .documents
         .active()
-        .map_or(("", false), |d| (&d.filename, d.buffer.borrow().is_dirty()));
+        .map_or(("", false), |d| (&d.filename, d.view.buffer.borrow().is_dirty()));
 
     if filename == state.osc_title_file_status.filename
         && dirty == state.osc_title_file_status.dirty
