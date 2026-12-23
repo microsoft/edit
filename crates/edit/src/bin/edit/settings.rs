@@ -12,7 +12,7 @@ pub struct Settings {
     pub path: PathBuf,
     pub auto_indent: bool,
     pub trim_auto_whitespace: bool,
-    pub file_associations: Vec<(String, &'static Language)>,
+    pub file_associations: Vec<(String, Option<&'static Language>)>,
     pub scroll_beyond_last_line: bool,
 }
 
@@ -95,8 +95,13 @@ impl Settings {
                 let Some(id) = value.as_str() else {
                     return Err(apperr::Error::SettingsInvalid("files.associations"));
                 };
-                let Some(language) = LANGUAGES.iter().find(|lang| lang.id == id) else {
-                    return Err(apperr::Error::SettingsInvalid("language ID"));
+                let language = if id == "plaintext" {
+                    None
+                } else {
+                    match LANGUAGES.iter().find(|lang| lang.id == id) {
+                        None => return Err(apperr::Error::SettingsInvalid("language ID")),
+                        l => l,
+                    }
                 };
 
                 self.file_associations.push((key.to_string(), language));

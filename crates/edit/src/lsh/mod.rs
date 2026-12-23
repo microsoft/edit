@@ -14,12 +14,10 @@ pub use highlighter::*;
 use lsh::glob::glob_match;
 pub use lsh::runtime::Language;
 
-pub fn process_file_associations<T>(
-    associations: &[(T, &'static Language)],
-    path: &Path,
-) -> Option<&'static Language>
+pub fn process_file_associations<T, L>(associations: &[(T, L)], path: &Path) -> Option<L>
 where
     T: AsRef<[u8]>,
+    L: Copy,
 {
     let path = path.as_os_str().as_encoded_bytes();
 
