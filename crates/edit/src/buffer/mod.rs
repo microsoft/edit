@@ -738,7 +738,7 @@ impl TextBuffer {
         self.buffer.clear();
 
         let done = read == 0;
-        if self.encoding == "UTF-8" {
+        if self.encoding.starts_with("UTF-8") {
             self.read_file_as_utf8(file, buf, first_chunk_len, done)?;
         } else {
             self.read_file_with_icu(file, buf, first_chunk_len, done)?;
@@ -4171,6 +4171,20 @@ mod tests {
             let before = buffer_state(&buf);
             buf.find_and_replace_all("foo", Default::default(), b"FooFoo").unwrap();
             assert_round_trip(&mut buf, &before, expected);
+        }
+    }
+
+    #[test]
+    fn test_reopen_as_utf8_bom() {
+        for text in ["foo\n", "\u{FEFF}foo\n"] {
+            let mut file = memfd().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+
+            let mut buf = prep_buffer("foo\n");
+            assert!(buf.read_file(&mut file, Some("UTF-8 BOM")).is_ok());
+            assert_eq!(buf.encoding(), "UTF-8 BOM");
+            assert_eq!(buffer_stored_bytes(&buf), b"foo\n");
         }
     }
 
