@@ -212,6 +212,7 @@ extends:
                   & $iscc /Q `
                       "/DSignedUninstallerDir=$env:SIGNED_UNINSTALLER_DIR" `
                       "/DAppVersion=$env:EDIT_VERSION" `
+                      "/DArchitecturesAllowed=x64os" `
                       "/DSource=$env:VPACK_ROOT\edit.exe" `
                       "/O$env:AGENT_TEMPDIRECTORY" `
                       /Fdummy `
