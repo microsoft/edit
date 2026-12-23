@@ -61,8 +61,8 @@ fn draw_menu_file(ctx: &mut Context, state: &mut State) {
         let mut truncated = false;
         match state.documents.add_file_path(path) {
             Ok(doc) => {
-                truncated = doc.buffer.borrow().file_was_truncated();
-                if let mut tb = doc.buffer.borrow_mut()
+                truncated = doc.view.buffer.borrow().file_was_truncated();
+                if let mut tb = doc.view.buffer.borrow_mut()
                     && tb.text_length() == 0
                 {
                     Settings::bootstrap(&mut tb);
@@ -87,7 +87,7 @@ fn draw_menu_file(ctx: &mut Context, state: &mut State) {
 
 fn draw_menu_edit(ctx: &mut Context, state: &mut State) {
     let doc = state.documents.active().unwrap();
-    let mut tb = doc.buffer.borrow_mut();
+    let mut tb = doc.view.buffer.borrow_mut();
 
     if ctx.menubar_menu_button(loc(LocId::EditUndo), 'U', kbmod::CTRL | vk::Z) {
         tb.undo();
@@ -128,7 +128,7 @@ fn draw_menu_edit(ctx: &mut Context, state: &mut State) {
 
 fn draw_menu_view(ctx: &mut Context, state: &mut State) {
     if let Some(doc) = state.documents.active() {
-        let mut tb = doc.buffer.borrow_mut();
+        let mut tb = doc.view.buffer.borrow_mut();
         let word_wrap = tb.is_word_wrap_enabled();
 
         // All values on the statusbar are currently document specific.

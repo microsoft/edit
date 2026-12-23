@@ -1211,7 +1211,7 @@ impl TextBuffer {
 
         // If we previously searched through the entire document and found 0 matches,
         // then we can avoid searching again.
-        if search.no_matches {
+        if search.no_matches && search.buffer_generation == self.buffer.generation() {
             return Ok(());
         }
 
@@ -1242,7 +1242,7 @@ impl TextBuffer {
         // Editors traditionally replace the previous search hit, not the next possible one.
         if let Some(search) = &self.search {
             let search = unsafe { &mut *search.get() };
-            if search.selection_generation == self.selection_generation {
+            if !search.no_matches && search.selection_generation == self.selection_generation {
                 let scratch = scratch_arena(None);
                 let zero_width = self.selection.is_none();
                 let parsed_replacements =
@@ -1390,6 +1390,7 @@ impl TextBuffer {
         if search.buffer_generation != self.buffer.generation() {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
+            search.no_matches = false;
             search.next_search_offset = offset;
         } else if search.next_search_offset != offset {
             search.next_search_offset = offset;
@@ -4285,6 +4286,25 @@ mod tests {
             let before = buffer_state(&buf);
             buf.find_and_replace_all("foo", Default::default(), b"FooFoo").unwrap();
             assert_round_trip(&mut buf, &before, expected);
+        }
+    }
+
+    #[test]
+    fn test_find_after_edit_without_match() {
+        let mut buf = prep_buffer("bar ");
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert!(!buf.has_selection());
+
+        // A miss isn't a zero-width match.
+        buf.find_and_replace("foo", Default::default(), b"x").unwrap();
+        assert_eq!(buffer_stored_bytes(&buf), b"bar ");
+
+        buf.write_raw(b"foo foo ");
+
+        for expected in [(0, 3), (4, 7), (0, 3)] {
+            buf.find_and_select("foo", Default::default()).unwrap();
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), expected);
         }
     }
 
