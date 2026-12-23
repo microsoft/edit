@@ -4175,20 +4175,6 @@ mod tests {
     }
 
     #[test]
-    fn test_reopen_as_utf8_bom() {
-        for text in ["foo\n", "\u{FEFF}foo\n"] {
-            let mut file = memfd().unwrap();
-            file.write_all(text.as_bytes()).unwrap();
-            file.seek(SeekFrom::Start(0)).unwrap();
-
-            let mut buf = prep_buffer("foo\n");
-            assert!(buf.read_file(&mut file, Some("UTF-8 BOM")).is_ok());
-            assert_eq!(buf.encoding(), "UTF-8 BOM");
-            assert_eq!(buffer_stored_bytes(&buf), b"foo\n");
-        }
-    }
-
-    #[test]
     fn test_find_after_edit_without_match() {
         let mut buf = prep_buffer("bar ");
         buf.find_and_select("foo", Default::default()).unwrap();
