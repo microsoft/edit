@@ -3,6 +3,7 @@
 
 //! Bindings to the ICU library.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::ffi::{CStr, c_char};
 use std::mem::MaybeUninit;
@@ -299,12 +300,20 @@ struct DoubleCache {
 /// Warning! No lifetime tracking is done here.
 /// I initially did it properly with a PhantomData marker for the TextBuffer
 /// lifetime, but it was a pain so now I don't. Not a big deal in our case.
-pub struct Text(&'static mut icu_ffi::UText);
+pub struct Text(TextInner);
+
+enum TextInner {
+    Icu(&'static mut icu_ffi::UText),
+    /// ICU is unavailable. See [`FallbackRegex`].
+    Fallback(*const TextBuffer),
+}
 
 impl Drop for Text {
     fn drop(&mut self) {
-        let f = assume_loaded();
-        unsafe { (f.utext_close)(self.0) };
+        if let TextInner::Icu(ut) = &mut self.0 {
+            let f = assume_loaded();
+            unsafe { (f.utext_close)(*ut) };
+        }
     }
 }
 
@@ -316,7 +325,9 @@ impl Text {
     /// The caller must ensure that the given [`TextBuffer`]
     /// outlives the returned `Text` instance.
     pub unsafe fn new(tb: &TextBuffer) -> Result<Self> {
-        let f = init_if_needed()?;
+        let Ok(f) = init_if_needed() else {
+            return Ok(Self(TextInner::Fallback(tb)));
+        };
 
         let mut status = icu_ffi::U_ZERO_ERROR;
         let ptr =
@@ -349,7 +360,7 @@ impl Text {
         ut.context = tb as *const TextBuffer as *mut _;
         ut.a = -1;
 
-        Ok(Self(ut))
+        Ok(Self(TextInner::Icu(ut)))
     }
 }
 
@@ -610,12 +621,19 @@ extern "C" fn utext_map_native_index_to_utf16(ut: &icu_ffi::UText, native_index:
 /// # Safety
 ///
 /// Warning! No lifetime tracking is done here.
-pub struct Regex(&'static mut icu_ffi::URegularExpression);
+pub struct Regex(RegexInner);
+
+enum RegexInner {
+    Icu(&'static mut icu_ffi::URegularExpression),
+    Fallback(FallbackRegex),
+}
 
 impl Drop for Regex {
     fn drop(&mut self) {
-        let f = assume_loaded();
-        unsafe { (f.uregex_close)(self.0) };
+        if let RegexInner::Icu(re) = &mut self.0 {
+            let f = assume_loaded();
+            unsafe { (f.uregex_close)(*re) };
+        }
     }
 }
 
@@ -636,7 +654,15 @@ impl Regex {
     ///
     /// The caller must ensure that the given `Text` outlives the returned `Regex` instance.
     pub unsafe fn new(pattern: &str, flags: i32, text: &Text) -> Result<Self> {
-        let f = init_if_needed()?;
+        let ut: *const icu_ffi::UText = match &text.0 {
+            TextInner::Icu(ut) => &**ut,
+            TextInner::Fallback(tb) => {
+                let re = FallbackRegex::new(pattern, flags, unsafe { &**tb })?;
+                return Ok(Self(RegexInner::Fallback(re)));
+            }
+        };
+
+        let f = assume_loaded();
         unsafe {
             let scratch = scratch_arena(None);
             let mut utf16 = BVec::empty();
@@ -655,22 +681,26 @@ impl Regex {
             // and "typically [in] the order of milliseconds", but this claim seems
             // highly outdated. On my CPU from 2021, a limit of 4096 equals roughly 600ms.
             (f.uregex_setTimeLimit)(ptr, 4096, &mut status);
-            (f.uregex_setUText)(ptr, text.0 as *const _ as *mut _, &mut status);
+            (f.uregex_setUText)(ptr, ut as *mut _, &mut status);
             if status.is_failure() {
                 return Err(status.as_error());
             }
 
-            Ok(Self(&mut *ptr))
+            Ok(Self(RegexInner::Icu(&mut *ptr)))
         }
     }
 
     /// Advances to the next match and yields its range.
     #[allow(clippy::should_implement_trait, reason = "no fallible iterators in the stdlib")]
     pub fn next(&mut self) -> Result<Option<Range<usize>>> {
-        let f = assume_loaded();
+        let re = match &mut self.0 {
+            RegexInner::Icu(re) => re,
+            RegexInner::Fallback(re) => return Ok(re.next()),
+        };
 
+        let f = assume_loaded();
         let mut status = icu_ffi::U_ZERO_ERROR;
-        let ok = unsafe { (f.uregex_findNext)(self.0, &mut status) };
+        let ok = unsafe { (f.uregex_findNext)(*re, &mut status) };
         if status.is_failure() {
             Err(status.as_error())
         } else if ok {
@@ -688,42 +718,64 @@ impl Regex {
     ///
     /// The caller must ensure that the given `Text` outlives the `Regex` instance.
     pub unsafe fn set_text(&mut self, text: &mut Text, offset: usize) {
-        // Get `utext_access` to detect the `TextBuffer::generation` change,
-        // and refresh its contents. This ensures that ICU doesn't reuse
-        // stale `UText::chunk_contents`, as it has no way tell that it's stale.
-        utext_access(text.0, offset as i64, true);
+        match (&mut self.0, &mut text.0) {
+            (RegexInner::Icu(re), TextInner::Icu(ut)) => {
+                // Get `utext_access` to detect the `TextBuffer::generation` change,
+                // and refresh its contents. This ensures that ICU doesn't reuse
+                // stale `UText::chunk_contents`, as it has no way tell that it's stale.
+                utext_access(ut, offset as i64, true);
 
-        let f = assume_loaded();
-        let mut status = icu_ffi::U_ZERO_ERROR;
-        unsafe { (f.uregex_setUText)(self.0, text.0 as *const _ as *mut _, &mut status) };
-        // `uregex_setUText` resets the regex to the start of the text.
-        // Because of this, we must also call `uregex_reset64`.
-        unsafe { (f.uregex_reset64)(self.0, offset as i64, &mut status) };
+                let f = assume_loaded();
+                let mut status = icu_ffi::U_ZERO_ERROR;
+                unsafe { (f.uregex_setUText)(*re, *ut, &mut status) };
+                // `uregex_setUText` resets the regex to the start of the text.
+                // Because of this, we must also call `uregex_reset64`.
+                unsafe { (f.uregex_reset64)(*re, offset as i64, &mut status) };
+            }
+            (RegexInner::Fallback(re), TextInner::Fallback(tb)) => {
+                re.load(unsafe { &**tb });
+                re.reset(offset);
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// Sets the regex to the absolute offset in the underlying text.
     pub fn reset(&mut self, offset: usize) {
-        let f = assume_loaded();
-        let mut status = icu_ffi::U_ZERO_ERROR;
-        unsafe { (f.uregex_reset64)(self.0, offset as i64, &mut status) };
+        match &mut self.0 {
+            RegexInner::Icu(re) => {
+                let f = assume_loaded();
+                let mut status = icu_ffi::U_ZERO_ERROR;
+                unsafe { (f.uregex_reset64)(*re, offset as i64, &mut status) };
+            }
+            RegexInner::Fallback(re) => re.reset(offset),
+        }
     }
 
     /// Gets captured group count.
     pub fn group_count(&mut self) -> i32 {
-        let f = assume_loaded();
+        let re = match &mut self.0 {
+            RegexInner::Icu(re) => re,
+            RegexInner::Fallback(re) => return re.regex.captures_len() as i32 - 1,
+        };
 
+        let f = assume_loaded();
         let mut status = icu_ffi::U_ZERO_ERROR;
-        let count = unsafe { (f.uregex_groupCount)(self.0, &mut status) };
+        let count = unsafe { (f.uregex_groupCount)(*re, &mut status) };
         if status.is_failure() { 0 } else { count }
     }
 
     /// Gets the text range of a captured group by index.
     pub fn group(&mut self, group: i32) -> Option<Range<usize>> {
-        let f = assume_loaded();
+        let re = match &mut self.0 {
+            RegexInner::Icu(re) => re,
+            RegexInner::Fallback(re) => return re.group(group),
+        };
 
+        let f = assume_loaded();
         let mut status = icu_ffi::U_ZERO_ERROR;
-        let start = unsafe { (f.uregex_start64)(self.0, group, &mut status) };
-        let end = unsafe { (f.uregex_end64)(self.0, group, &mut status) };
+        let start = unsafe { (f.uregex_start64)(*re, group, &mut status) };
+        let end = unsafe { (f.uregex_end64)(*re, group, &mut status) };
         if status.is_failure() {
             None
         } else {
@@ -731,6 +783,91 @@ impl Regex {
             let end = end.max(start);
             Some(start as usize..end as usize)
         }
+    }
+}
+
+/// A `regex-lite` based fallback for when ICU is unavailable.
+/// It only supports ASCII case folding and ASCII `\w`, `\b`, etc.
+///
+/// regex-lite only operates on contiguous `&str`, so this holds a copy of the entire document.
+struct FallbackRegex {
+    regex: regex_lite::Regex,
+    captures: regex_lite::CaptureLocations,
+    haystack: String,
+    offset: usize,
+    matched: bool,
+}
+
+impl FallbackRegex {
+    fn new(pattern: &str, flags: i32, tb: &TextBuffer) -> Result<Self> {
+        let pattern = if flags & Regex::LITERAL != 0 {
+            Cow::Owned(regex_lite::escape(pattern))
+        } else {
+            Cow::Borrowed(pattern)
+        };
+        // Same as ICU: Multi-line mode is always enabled, and `\r\n` is a line break.
+        let regex = regex_lite::RegexBuilder::new(&pattern)
+            .case_insensitive(flags & Regex::CASE_INSENSITIVE != 0)
+            .multi_line(true)
+            .crlf(true)
+            .build()
+            .map_err(|_| ILLEGAL_ARGUMENT_ERROR)?;
+        let captures = regex.capture_locations();
+
+        let mut re = Self { regex, captures, haystack: String::new(), offset: 0, matched: false };
+        re.load(tb);
+        Ok(re)
+    }
+
+    fn load(&mut self, tb: &TextBuffer) {
+        let mut bytes = mem::take(&mut self.haystack).into_bytes();
+        bytes.clear();
+        bytes.reserve(tb.text_length());
+
+        while bytes.len() < tb.text_length() {
+            bytes.extend_from_slice(tb.read_forward(bytes.len()));
+        }
+
+        // Replace invalid UTF-8 byte-by-byte with U+001A SUBSTITUTE to keep offsets intact.
+        let mut beg = 0;
+        while let Err(err) = str::from_utf8(&bytes[beg..]) {
+            let bad = beg + err.valid_up_to();
+            beg = err.error_len().map_or(bytes.len(), |len| bad + len);
+            bytes[bad..beg].fill(0x1a);
+        }
+
+        self.haystack = unsafe { String::from_utf8_unchecked(bytes) };
+    }
+
+    fn reset(&mut self, offset: usize) {
+        self.offset = offset;
+        self.matched = false;
+    }
+
+    fn next(&mut self) -> Option<Range<usize>> {
+        self.matched = false;
+        if self.offset > self.haystack.len() {
+            return None;
+        }
+
+        let m = self.regex.captures_read_at(&mut self.captures, &self.haystack, self.offset)?;
+        self.matched = true;
+        self.offset = m.end();
+
+        // Same as ICU: Don't yield the same empty match twice.
+        if m.is_empty() {
+            self.offset += self.haystack[m.end()..].chars().next().map_or(1, char::len_utf8);
+        }
+
+        Some(m.range())
+    }
+
+    fn group(&self, group: i32) -> Option<Range<usize>> {
+        if !self.matched {
+            return None;
+        }
+        let (beg, end) = self.captures.get(group as usize)?;
+        Some(beg..end)
     }
 }
 

@@ -23,6 +23,7 @@ single-threaded = []
 
 [dependencies]
 lsh = { path = "../lsh", version = "0.1", default-features = false, features = ["compiler", "glob"] }
+regex-lite = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

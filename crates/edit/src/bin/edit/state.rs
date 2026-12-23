@@ -103,7 +103,6 @@ pub struct StateSearch {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum StateSearchKind {
     Hidden,
-    Disabled,
     Search,
     Replace,
 }
