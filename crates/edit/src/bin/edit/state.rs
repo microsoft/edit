@@ -28,6 +28,7 @@ impl From<apperr::Error> for FormatApperr {
 impl std::fmt::Display for FormatApperr {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0 {
+            apperr::Error::Cli(ref message) => f.write_str(message),
             apperr::Error::SettingsInvalid(what) => {
                 write!(f, "{}{}", loc(LocId::SettingsInvalid), what)
             }
