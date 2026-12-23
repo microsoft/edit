@@ -180,7 +180,13 @@ pub type RcTextBufferView = Rc<TextBufferView>;
 
 impl TextBufferView {
     pub fn new_rc(buffer: RcTextBuffer) -> RcTextBufferView {
-        Rc::new(Self { buffer, state: Default::default() })
+        let state = TextareaState { scroll_beyond_last_line: true, ..Default::default() };
+        Rc::new(Self { buffer, state: SemiRefCell::new(state) })
+    }
+
+    /// Sets whether the last line can scroll all the way to the top of the viewport.
+    pub fn set_scroll_beyond_last_line(&self, enabled: bool) {
+        self.state.borrow_mut().scroll_beyond_last_line = enabled;
     }
 }
 
@@ -188,7 +194,16 @@ impl TextBufferView {
 struct TextareaState {
     scroll_offset: Point,
     scroll_offset_x_max: CoordType,
+    viewport_height: CoordType,
     preferred_column: CoordType,
+    scroll_beyond_last_line: bool,
+}
+
+impl TextareaState {
+    fn scroll_max_y(&self, lines: CoordType) -> CoordType {
+        let visible = if self.scroll_beyond_last_line { 1 } else { self.viewport_height.max(1) };
+        (lines - visible).max(0)
+    }
 }
 
 struct CachedTextBuffer {
@@ -345,7 +360,6 @@ pub struct Tui {
     /// track the state across frames and input events.
     /// This also applies to the remaining members in this block below.
     size: Size,
-    scroll_beyond_last_line: bool,
     /// Last known mouse position.
     mouse_position: Point,
     /// Between mouse down and up, the position where the mouse was pressed.
@@ -426,7 +440,6 @@ impl Tui {
             modal_default_fg: StraightRgba::zero(),
 
             size: Size { width: 80, height: 24 },
-            scroll_beyond_last_line: true,
             mouse_position: Point::MIN,
             mouse_down_position: Point::MIN,
             left_mouse_down_target: 0,
@@ -504,11 +517,6 @@ impl Tui {
     /// Set the viewport size.
     pub fn set_size(&mut self, size: Size) {
         self.size = size;
-    }
-
-    /// Sets whether textareas may scroll past the final document line.
-    pub fn set_scroll_beyond_last_line(&mut self, enabled: bool) {
-        self.scroll_beyond_last_line = enabled;
     }
 
     /// Returns an indexed color from the framebuffer.
@@ -1069,22 +1077,12 @@ impl Tui {
 
                 if !tc.single_line {
                     // Render the scrollbar.
-                    let track = Rect {
-                        left: inner_clipped.right - 1,
-                        top: inner_clipped.top,
-                        right: inner_clipped.right,
-                        bottom: inner_clipped.bottom,
-                    };
-                    let scroll_bounds = textarea_scroll_bounds(
-                        tb.visual_line_count(),
-                        inner.height(),
-                        self.scroll_beyond_last_line,
-                    );
+                    let track = Rect { left: inner.right - 1, ..inner };
                     tc.thumb_height = self.framebuffer.draw_scrollbar(
                         inner_clipped,
                         track,
                         state.scroll_offset.y,
-                        scroll_bounds.content_height,
+                        inner.height() + state.scroll_max_y(tb.visual_line_count()),
                     );
                 }
             }
@@ -2229,7 +2227,6 @@ impl<'a> Context<'a, '_> {
             has_focus: self.tui.is_node_focused(node.id),
         };
 
-        let mut viewport_height = 0;
         let mut tb = view.buffer.borrow_mut();
         let mut state = view.state.borrow_mut();
         if let TextBufferPayload::Editline(text) = &payload {
@@ -2239,10 +2236,21 @@ impl<'a> Context<'a, '_> {
         if let Some(node_prev) = self.tui.prev_node_map.get(node.id) {
             let node_prev = node_prev.borrow();
             if let NodeContent::Textarea(content_prev) = &node_prev.content {
-                viewport_height = node_prev.inner.height();
                 if ptr::eq(view, content_prev.view) {
                     content.scroll_offset_y_drag_start = content_prev.scroll_offset_y_drag_start;
                     content.thumb_height = content_prev.thumb_height;
+                }
+
+                // Keep the cursor visible when the viewport height changes.
+                if let height = node_prev.inner.height()
+                    && height > 0
+                    && height != state.viewport_height
+                {
+                    let row = tb.cursor_visual_pos().y - state.scroll_offset.y;
+                    if (height..state.viewport_height).contains(&row) {
+                        state.scroll_offset.y += row - height + 1;
+                    }
+                    state.viewport_height = height;
                 }
 
                 let mut text_width = node_prev.inner.width();
@@ -2256,8 +2264,9 @@ impl<'a> Context<'a, '_> {
                 make_cursor_visible |=
                     self.textarea_handle_input(&mut content, &node_prev, &mut tb, &mut state);
                 if make_cursor_visible {
-                    self.textarea_make_cursor_visible(&mut state, &node_prev, &tb);
+                    self.textarea_make_cursor_visible(&mut state, &tb);
                 }
+                self.textarea_adjust_scroll_offset(&mut state, &tb);
             } else {
                 debug_assert!(false);
             }
@@ -2267,8 +2276,6 @@ impl<'a> Context<'a, '_> {
         if dirty && let TextBufferPayload::Editline(text) = payload {
             tb.save_as_string(text);
         }
-
-        self.textarea_adjust_scroll_offset(&mut state, &tb, viewport_height);
 
         if single_line {
             node.attributes.fg = self.indexed(IndexedColor::Foreground);
@@ -2426,17 +2433,10 @@ impl<'a> Context<'a, '_> {
                         content.scroll_offset_y_drag_start = tc.scroll_offset.y;
                     }
 
-                    // Use the same scroll range as the scrollbar thumb.
-                    // `track_height` is the same as the viewport height.
-                    let scrollable_height = textarea_scroll_bounds(
-                        tb.visual_line_count(),
-                        inner.height(),
-                        self.tui.scroll_beyond_last_line,
-                    )
-                    .offset_max;
+                    let scrollable_height = tc.scroll_max_y(tb.visual_line_count());
+                    let trackable = track_rect.height() - content.thumb_height;
 
-                    if scrollable_height > 0 {
-                        let trackable = track_rect.height() - content.thumb_height;
+                    if scrollable_height > 0 && trackable > 0 {
                         let delta_y = mouse.y - self.tui.mouse_down_position.y;
                         tc.scroll_offset.y = content.scroll_offset_y_drag_start
                             + (delta_y as i64 * scrollable_height as i64 / trackable as i64)
@@ -2857,12 +2857,7 @@ impl<'a> Context<'a, '_> {
         make_cursor_visible
     }
 
-    fn textarea_make_cursor_visible(
-        &self,
-        tc: &mut TextareaState,
-        node_prev: &Node,
-        tb: &TextBuffer,
-    ) {
+    fn textarea_make_cursor_visible(&self, tc: &mut TextareaState, tb: &TextBuffer) {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
@@ -2871,37 +2866,23 @@ impl<'a> Context<'a, '_> {
         scroll_x = scroll_x.min(cursor_x - 10);
         scroll_x = scroll_x.max(cursor_x - text_width + 10);
 
-        let viewport_height = node_prev.inner.height();
         let cursor_y = tb.cursor_visual_pos().y;
-        scroll_y = textarea_scroll_offset_for_cursor(
-            scroll_y,
-            cursor_y,
-            tb.visual_line_count(),
-            viewport_height,
-            self.tui.scroll_beyond_last_line,
-        );
+        // Scroll up if the cursor is above the visible area.
+        scroll_y = scroll_y.min(cursor_y);
+        // Scroll down if the cursor is below the visible area.
+        scroll_y = scroll_y.max(cursor_y - tc.viewport_height + 1);
 
         tc.scroll_offset.x = scroll_x;
         tc.scroll_offset.y = scroll_y;
     }
 
-    fn textarea_adjust_scroll_offset(
-        &self,
-        tc: &mut TextareaState,
-        tb: &TextBuffer,
-        viewport_height: CoordType,
-    ) {
+    fn textarea_adjust_scroll_offset(&self, tc: &mut TextareaState, tb: &TextBuffer) {
         let mut scroll_x = tc.scroll_offset.x;
         let mut scroll_y = tc.scroll_offset.y;
 
         scroll_x = scroll_x.min(tc.scroll_offset_x_max.max(tb.cursor_visual_pos().x) - 10);
         scroll_x = scroll_x.max(0);
-        scroll_y = clamp_textarea_scroll_offset(
-            scroll_y,
-            tb.visual_line_count(),
-            viewport_height,
-            self.tui.scroll_beyond_last_line,
-        );
+        scroll_y = scroll_y.clamp(0, tc.scroll_max_y(tb.visual_line_count()));
 
         if tb.is_word_wrap_enabled() {
             scroll_x = 0;
@@ -3848,135 +3829,6 @@ struct TextareaContent<'a> {
     has_focus: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct TextareaScrollBounds {
-    offset_max: CoordType,
-    content_height: CoordType,
-}
-
-fn textarea_scroll_bounds(
-    visual_line_count: CoordType,
-    viewport_height: CoordType,
-    scroll_beyond_last_line: bool,
-) -> TextareaScrollBounds {
-    let visual_line_count = visual_line_count.max(0);
-    let viewport_height = viewport_height.max(0);
-    let offset_max = if scroll_beyond_last_line {
-        visual_line_count.saturating_sub(1)
-    } else {
-        visual_line_count.saturating_sub(viewport_height)
-    }
-    .max(0);
-
-    TextareaScrollBounds { offset_max, content_height: viewport_height.saturating_add(offset_max) }
-}
-
-fn clamp_textarea_scroll_offset(
-    scroll_offset: CoordType,
-    visual_line_count: CoordType,
-    viewport_height: CoordType,
-    scroll_beyond_last_line: bool,
-) -> CoordType {
-    let bounds =
-        textarea_scroll_bounds(visual_line_count, viewport_height, scroll_beyond_last_line);
-    scroll_offset.clamp(0, bounds.offset_max)
-}
-
-fn textarea_scroll_offset_for_cursor(
-    scroll_offset: CoordType,
-    cursor_y: CoordType,
-    visual_line_count: CoordType,
-    viewport_height: CoordType,
-    scroll_beyond_last_line: bool,
-) -> CoordType {
-    let viewport_height = viewport_height.max(1);
-    let scroll_offset =
-        scroll_offset.min(cursor_y).max(cursor_y.saturating_sub(viewport_height - 1));
-    clamp_textarea_scroll_offset(
-        scroll_offset,
-        visual_line_count,
-        viewport_height,
-        scroll_beyond_last_line,
-    )
-}
-
-#[cfg(test)]
-mod textarea_scroll_tests {
-    use super::*;
-
-    #[test]
-    fn test_scroll_beyond_last_line_preserves_default_bounds() {
-        for (visual_lines, viewport_height) in [(1, 5), (5, 5), (9, 5)] {
-            let bounds = textarea_scroll_bounds(visual_lines, viewport_height, true);
-            assert_eq!(bounds.offset_max, visual_lines - 1);
-            assert_eq!(bounds.content_height, visual_lines + viewport_height - 1);
-        }
-    }
-
-    #[test]
-    fn test_scroll_bounds_without_overscroll() {
-        for (visual_lines, viewport_height, expected_max) in [(3, 5, 0), (5, 5, 0), (9, 5, 4)] {
-            let bounds = textarea_scroll_bounds(visual_lines, viewport_height, false);
-            assert_eq!(bounds.offset_max, expected_max);
-            assert_eq!(bounds.content_height, viewport_height + expected_max);
-            assert_eq!(bounds.content_height - viewport_height, bounds.offset_max);
-        }
-    }
-
-    #[test]
-    fn test_wrapped_visual_lines_define_scroll_bounds() {
-        let mut buffer = TextBuffer::new(false).unwrap();
-        buffer.set_word_wrap(true);
-        buffer.set_width(4);
-        buffer.write_raw(b"abcdefghijkl");
-        assert_eq!(buffer.visual_line_count(), 3);
-
-        let bounds = textarea_scroll_bounds(buffer.visual_line_count(), 2, false);
-        assert_eq!(bounds.offset_max, 1);
-        assert_eq!(bounds.content_height, 3);
-    }
-
-    #[test]
-    fn test_cursor_on_final_line_stays_visible_without_overscroll() {
-        let visual_lines = 20;
-        let viewport_height = 6;
-        let final_line = visual_lines - 1;
-        let offset =
-            textarea_scroll_offset_for_cursor(0, final_line, visual_lines, viewport_height, false);
-
-        assert_eq!(offset, visual_lines - viewport_height);
-        assert_eq!(final_line, offset + viewport_height - 1);
-    }
-
-    #[test]
-    fn test_scroll_bounds_recalculate_after_resize_and_shrink() {
-        assert_eq!(textarea_scroll_bounds(100, 20, false).offset_max, 80);
-        assert_eq!(textarea_scroll_bounds(100, 40, false).offset_max, 60);
-        assert_eq!(textarea_scroll_bounds(12, 40, false).offset_max, 0);
-        assert_eq!(clamp_textarea_scroll_offset(80, 100, 40, false), 60);
-        assert_eq!(clamp_textarea_scroll_offset(60, 12, 40, false), 0);
-    }
-
-    #[test]
-    fn test_scroll_bounds_handle_empty_and_extreme_sizes() {
-        assert_eq!(
-            textarea_scroll_bounds(0, 10, false),
-            TextareaScrollBounds { offset_max: 0, content_height: 10 }
-        );
-        assert_eq!(textarea_scroll_bounds(1, 0, false).offset_max, 1);
-        assert_eq!(
-            textarea_scroll_bounds(CoordType::MAX, CoordType::MAX, true).offset_max,
-            CoordType::MAX - 1
-        );
-        assert_eq!(
-            textarea_scroll_bounds(CoordType::MAX, CoordType::MAX, false).content_height,
-            CoordType::MAX
-        );
-        assert_eq!(clamp_textarea_scroll_offset(CoordType::MAX, 10, 4, false), 6);
-        assert_eq!(clamp_textarea_scroll_offset(CoordType::MIN, 10, 4, false), 0);
-    }
-}
-
 /// NOTE: Must not contain items that require drop().
 #[derive(Clone)]
 struct ScrollareaContent {
@@ -4306,5 +4158,46 @@ impl<'a> Node<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_textarea_scroll_and_resize() {
+        let mut tui = Tui::new().unwrap();
+        let view = TextBufferView::new_rc(TextBuffer::new_rc(false).unwrap());
+        view.buffer.borrow_mut().write_raw(b"1\n2\n3\n4\n5\n6\n7\n8\n9\n10");
+        let other = TextBufferView::new_rc(view.buffer.clone());
+        view.set_scroll_beyond_last_line(false);
+
+        let mut draw = |view: &RcTextBufferView, input| {
+            let mut input = Some(input);
+            while input.is_some() || tui.needs_settling() {
+                let mut ctx = tui.create_context(input.take());
+                ctx.textarea("textarea", view.clone());
+                ctx.inherit_focus();
+                ctx.attr_intrinsic_size(ctx.size());
+            }
+            view.state.borrow().scroll_offset.y
+        };
+        let resize = |height| Input::Resize(Size { width: 40, height });
+        let ctrl = |key| Input::Keyboard(kbmod::CTRL | key);
+
+        draw(&view, resize(5));
+        assert_eq!(draw(&view, ctrl(vk::END)), 5);
+        assert_eq!(draw(&view, resize(8)), 2);
+        assert_eq!(draw(&view, resize(5)), 5);
+
+        // Only the other view can scroll past the last line.
+        assert_eq!(draw(&other, ctrl(vk::END)), 5);
+        assert_eq!(draw(&other, ctrl(vk::DOWN)), 6);
+        assert_eq!(draw(&view, ctrl(vk::DOWN)), 5);
+
+        // Don't bring an intentionally scrolled-off cursor back into view.
+        assert_eq!(draw(&view, ctrl(vk::UP)), 4);
+        assert_eq!(draw(&view, resize(4)), 4);
     }
 }

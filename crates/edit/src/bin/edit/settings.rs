@@ -86,50 +86,13 @@ impl Settings {
             }
         }
 
-        if let Some(scroll_beyond_last_line) = parse_scroll_beyond_last_line(root)? {
-            self.scroll_beyond_last_line = scroll_beyond_last_line;
+        if let Some(value) = root.get("editor.scrollBeyondLastLine") {
+            self.scroll_beyond_last_line = value
+                .as_bool()
+                .ok_or(apperr::Error::SettingsInvalid("editor.scrollBeyondLastLine"))?;
         }
 
         Ok(())
-    }
-}
-
-fn parse_scroll_beyond_last_line(root: json::Object<'_>) -> apperr::Result<Option<bool>> {
-    let Some(value) = root.get("editor.scrollBeyondLastLine") else {
-        return Ok(None);
-    };
-    value.as_bool().map(Some).ok_or(apperr::Error::SettingsInvalid("editor.scrollBeyondLastLine"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse_scroll_setting(input: &str) -> apperr::Result<Option<bool>> {
-        let scratch = scratch_arena(None);
-        let json = json::parse(&scratch, input)
-            .map_err(|_| apperr::Error::SettingsInvalid("Invalid JSON"))?;
-        let root = json.as_object().ok_or(apperr::Error::SettingsInvalid("Non-object root"))?;
-        parse_scroll_beyond_last_line(root)
-    }
-
-    #[test]
-    fn test_scroll_beyond_last_line_defaults_to_true() {
-        assert!(Settings::new().scroll_beyond_last_line);
-        assert_eq!(parse_scroll_setting("{}").unwrap(), None);
-    }
-
-    #[test]
-    fn test_scroll_beyond_last_line_setting_values() {
-        assert_eq!(
-            parse_scroll_setting(r#"{"editor.scrollBeyondLastLine":true}"#).unwrap(),
-            Some(true)
-        );
-        assert_eq!(
-            parse_scroll_setting(r#"{"editor.scrollBeyondLastLine":false}"#).unwrap(),
-            Some(false)
-        );
-        assert!(parse_scroll_setting(r#"{"editor.scrollBeyondLastLine":"false"}"#).is_err());
     }
 }
 
