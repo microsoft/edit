@@ -152,9 +152,9 @@ impl DocumentManager {
             return false;
         };
 
-        // Already active (= last) document matched? Nothing to do.
+        // The active document matched, so no reordering is needed.
         if idx == self.list.len() - 1 {
-            return false;
+            return true;
         }
 
         // Otherwise, move the matched document to the end of the list so it becomes active.
