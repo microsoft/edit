@@ -1691,9 +1691,11 @@ vi = "Cảnh báo"
 zh-hans = "警告"
 zh-hant = "警告"
 
-# Shown when a file is only partially loaded due to the buffer capacity
 [FileLoadTruncatedWarning]
-en = "Only part of this file was loaded because it exceeded Edit's buffer capacity. Saving over the original file will discard the unloaded remainder."
+en = "The buffer is full. Part of the file may be missing."
+
+[FileLoadTruncatedSave]
+en = "Saving over the original will discard any missing data."
 
 [ErrorDialogTitle]
 en = "Error"

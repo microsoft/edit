@@ -304,7 +304,6 @@ pub struct TextBuffer {
     language: Option<&'static Language>,
     ruler: CoordType,
     encoding: &'static str,
-    file_was_truncated: bool,
     newline_format: NewlineFormat,
     newline_normalization: Option<NewlineFormat>,
     insert_final_newline: bool,
@@ -356,7 +355,6 @@ impl TextBuffer {
             language: None,
             ruler: 0,
             encoding: "UTF-8",
-            file_was_truncated: false,
             newline_format: if cfg!(windows) { NewlineFormat::CrLf } else { NewlineFormat::Lf },
             newline_normalization: None,
             insert_final_newline: false, // NOTE: Even with POSIX, single-line buffers need this to be false
@@ -411,11 +409,6 @@ impl TextBuffer {
     /// The encoding used during reading/writing. "UTF-8" is the default.
     pub fn encoding(&self) -> &'static str {
         self.encoding
-    }
-
-    /// Returns whether the most recent file load stopped at the buffer capacity.
-    pub fn file_was_truncated(&self) -> bool {
-        self.file_was_truncated
     }
 
     /// Set the encoding used during reading/writing.
@@ -718,9 +711,8 @@ impl TextBuffer {
     }
 
     /// Reads a file from disk into the text buffer, detecting encoding and BOM.
-    pub fn read_file(&mut self, file: &mut File, encoding: Option<&'static str>) -> IoResult<()> {
-        self.file_was_truncated = false;
-
+    /// Returns `true` if the buffer filled up, even if the file fit exactly.
+    pub fn read_file(&mut self, file: &mut File, encoding: Option<&'static str>) -> IoResult<bool> {
         let scratch = scratch_arena(None);
         let buf = scratch.alloc_uninit_array();
         let mut first_chunk_len = 0;
@@ -747,11 +739,11 @@ impl TextBuffer {
         self.buffer.clear();
 
         let done = read == 0;
-        if self.encoding == "UTF-8" {
-            self.read_file_as_utf8(file, buf, first_chunk_len, done)?;
+        let full = if self.encoding == "UTF-8" {
+            self.read_file_as_utf8(file, buf, first_chunk_len, done)?
         } else {
-            self.read_file_with_icu(file, buf, first_chunk_len, done)?;
-        }
+            self.read_file_with_icu(file, buf, first_chunk_len, done)?
+        };
 
         // Figure out
         // * the logical line count
@@ -862,7 +854,7 @@ impl TextBuffer {
         }
 
         self.recalc_after_content_swap();
-        Ok(())
+        Ok(full)
     }
 
     fn read_file_as_utf8(
@@ -871,7 +863,7 @@ impl TextBuffer {
         buf: &mut [MaybeUninit<u8>; 4 * KIBI],
         first_chunk_len: usize,
         done: bool,
-    ) -> io::Result<()> {
+    ) -> io::Result<bool> {
         // Get the length of the file. 0 = not a file.
         let file_len = if done {
             // But if the first 4KiB read already contains the entire file, we won't need
@@ -897,9 +889,12 @@ impl TextBuffer {
             }
 
             self.buffer.replace(0..0, first_chunk);
-        }
-        if done {
-            return Ok(());
+            if self.text_length() != first_chunk.len() {
+                return Ok(true);
+            }
+            if done {
+                return Ok(false);
+            }
         }
 
         loop {
@@ -908,7 +903,7 @@ impl TextBuffer {
                 // * Read the file until the end
                 // * And if we're still reading at that point, read in 4KiB chunks (e.g. if someone wrote
                 //   to the file concurrently; typically this won't happen, so the chunk size is small).
-                file_len.checked_sub(self.text_length()).unwrap_or(4 * KIBI)
+                file_len.saturating_sub(self.text_length()).max(4 * KIBI)
             } else {
                 // For pipes, sockets, etc., read in 128KiB chunks, because anything smaller has poor perf.
                 128 * KIBI
@@ -916,22 +911,16 @@ impl TextBuffer {
 
             let gap = self.buffer.allocate_gap(self.text_length(), chunk_size, 0);
             if gap.is_empty() {
-                if self.buffer.is_at_capacity() {
-                    let mut probe = [0];
-                    self.file_was_truncated = file.read(&mut probe)? != 0;
-                }
-                break;
+                return Ok(true);
             }
 
             let read = file.read(gap)?;
             if read == 0 {
-                break;
+                return Ok(false);
             }
 
             self.buffer.commit_gap(read);
         }
-
-        Ok(())
     }
 
     fn read_file_with_icu(
@@ -940,7 +929,7 @@ impl TextBuffer {
         buf: &mut [MaybeUninit<u8>; 4 * KIBI],
         first_chunk_len: usize,
         mut done: bool,
-    ) -> IoResult<()> {
+    ) -> IoResult<bool> {
         let scratch = scratch_arena(None);
         let pivot_buffer = scratch.alloc_uninit_slice(4 * KIBI);
         let mut c = icu::Converter::new(pivot_buffer, self.encoding, "UTF-8")?;
@@ -950,8 +939,7 @@ impl TextBuffer {
             let off = self.text_length();
             let gap = self.buffer.allocate_gap(off, 8 * KIBI, 0);
             if gap.is_empty() {
-                self.file_was_truncated = self.buffer.is_at_capacity();
-                return Ok(());
+                return Ok(true);
             }
             let (input_advance, mut output_advance) =
                 c.convert(first_chunk, slice_as_uninit_mut(gap))?;
@@ -974,23 +962,15 @@ impl TextBuffer {
         let mut buf_len = 0;
 
         loop {
+            let gap = self.buffer.allocate_gap(self.text_length(), 8 * KIBI, 0);
+            if gap.is_empty() {
+                return Ok(true);
+            }
+
             if !done {
                 let read = file_read_uninit(file, &mut buf[buf_len..])?;
                 buf_len += read;
                 done = read == 0;
-            }
-
-            let gap = self.buffer.allocate_gap(self.text_length(), 8 * KIBI, 0);
-            if gap.is_empty() {
-                if self.buffer.is_at_capacity() {
-                    self.file_was_truncated = buf_len != 0 || !done;
-                    if !self.file_was_truncated && done {
-                        let mut probe = [MaybeUninit::uninit(); 1];
-                        let (_, output_advance) = c.convert(&[], &mut probe)?;
-                        self.file_was_truncated = output_advance != 0;
-                    }
-                }
-                break;
             }
 
             let read = unsafe { buf[..buf_len].assume_init_ref() };
@@ -1002,12 +982,10 @@ impl TextBuffer {
             buf_len -= input_advance;
             buf.copy_within(input_advance.., 0);
 
-            if flush {
-                break;
+            if flush && output_advance == 0 {
+                return Ok(false);
             }
         }
-
-        Ok(())
     }
 
     /// Writes the text buffer contents to a file, handling BOM and encoding.
@@ -3522,25 +3500,6 @@ mod tests {
     }
 
     #[test]
-    fn test_read_file_reports_small_buffer_capacity() {
-        const CAPACITY: usize = 128 * KIBI;
-
-        for (len, truncated) in [(CAPACITY - 1, false), (CAPACITY, false), (CAPACITY + 1, true)] {
-            let contents = vec![b'x'; len];
-            let mut file = memfd().unwrap();
-            file.write_all(&contents).unwrap();
-            file.seek(SeekFrom::Start(0)).unwrap();
-
-            let mut buf = TextBuffer::new(true).unwrap();
-            buf.read_file(&mut file, Some("UTF-8")).unwrap();
-
-            assert_eq!(buf.text_length(), len.min(CAPACITY));
-            assert_eq!(buffer_stored_bytes(&buf), contents[..len.min(CAPACITY)]);
-            assert_eq!(buf.file_was_truncated(), truncated);
-        }
-    }
-
-    #[test]
     fn test_read_file_reports_icu_capacity_and_pending_output() {
         const CAPACITY: usize = 128 * KIBI;
 
@@ -3552,11 +3511,14 @@ mod tests {
             return;
         }
 
-        for (characters, pending_surrogate, truncated) in [
-            (CAPACITY - 1, false, false),
-            (CAPACITY, false, false),
-            (CAPACITY + 1, false, true),
-            (CAPACITY, true, true),
+        for (characters, pending_surrogate) in [
+            (CAPACITY - 1, false),
+            (CAPACITY, false),
+            (CAPACITY + 1, false),
+            (CAPACITY, true),
+            (CAPACITY - 1, true),
+            (CAPACITY - 3, true),
+            (CAPACITY - 4, true),
         ] {
             let mut contents =
                 Vec::with_capacity(characters * 2 + usize::from(pending_surrogate) * 2);
@@ -3572,43 +3534,16 @@ mod tests {
             file.seek(SeekFrom::Start(0)).unwrap();
 
             let mut buf = TextBuffer::new(true).unwrap();
-            buf.read_file(&mut file, Some("UTF-16LE")).unwrap();
+            let full = buf.read_file(&mut file, Some("UTF-16LE")).unwrap();
 
-            assert_eq!(buf.text_length(), CAPACITY.min(characters));
-            assert!(buffer_stored_bytes(&buf).iter().all(|&byte| byte == b'A'));
-            assert_eq!(buf.file_was_truncated(), truncated);
+            let mut expected = vec![b'A'; characters];
+            if pending_surrogate {
+                expected.extend_from_slice("�".as_bytes());
+            }
+            assert_eq!(full, expected.len() >= CAPACITY);
+            expected.truncate(CAPACITY);
+            assert_eq!(buffer_stored_bytes(&buf), expected);
         }
-    }
-
-    #[test]
-    fn test_icu_converter_flushes_pending_output_at_capacity() {
-        const CAPACITY: usize = 128 * KIBI;
-
-        if !icu::get_available_encodings()
-            .all
-            .iter()
-            .any(|encoding| encoding.canonical == "UTF-16LE")
-        {
-            return;
-        }
-
-        let scratch = scratch_arena(None);
-        let pivot_buffer = scratch.alloc_uninit_slice(4 * KIBI);
-        let mut converter = icu::Converter::new(pivot_buffer, "UTF-16LE", "UTF-8").unwrap();
-        let mut source = Vec::with_capacity(CAPACITY * 2 + 2);
-        for _ in 0..CAPACITY {
-            source.extend_from_slice(b"A\0");
-        }
-        source.extend_from_slice(b"\x00\xD8");
-
-        let mut output = vec![MaybeUninit::uninit(); CAPACITY];
-        let (input_advance, output_advance) = converter.convert(&source, &mut output).unwrap();
-        assert_eq!(input_advance, source.len());
-        assert_eq!(output_advance, CAPACITY);
-
-        let mut pending_output = [MaybeUninit::uninit(); 1];
-        let (_, output_advance) = converter.convert(&[], &mut pending_output).unwrap();
-        assert_ne!(output_advance, 0);
     }
 
     fn buffer_stored_bytes(buf: &TextBuffer) -> Vec<u8> {

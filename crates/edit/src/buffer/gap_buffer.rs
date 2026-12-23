@@ -107,10 +107,6 @@ impl GapBuffer {
             return;
         }
 
-        if matches!(&self.buffer, BackingBuffer::Vec(..)) {
-            return;
-        }
-
         if self.text_length != 0 {
             debug_assert!(false);
             return;
@@ -138,10 +134,6 @@ impl GapBuffer {
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> usize {
         self.text_length
-    }
-
-    pub(super) fn is_at_capacity(&self) -> bool {
-        self.text_length >= self.reserve
     }
 
     /// The current revision.

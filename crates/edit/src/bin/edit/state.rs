@@ -136,9 +136,8 @@ pub struct State {
 
     pub documents: DocumentManager,
 
-    // A ring buffer of the last 10 errors and warnings.
+    // A ring buffer of the last 10 errors.
     pub error_log: [String; 10],
-    error_log_warning: [bool; 10],
     pub error_log_index: usize,
     pub error_log_count: usize,
 
@@ -190,7 +189,6 @@ impl State {
             documents: Default::default(),
 
             error_log: [const { String::new() }; 10],
-            error_log_warning: [false; 10],
             error_log_index: 0,
             error_log_count: 0,
 
@@ -236,20 +234,11 @@ impl State {
 
     pub fn add_error(&mut self, err: apperr::Error) -> bool {
         let msg = format!("{}", FormatApperr::from(err));
-        self.add_log_message(msg, false)
-    }
-
-    pub fn add_warning(&mut self, msg: &str) -> bool {
-        self.add_log_message(msg.to_owned(), true)
-    }
-
-    fn add_log_message(&mut self, msg: String, warning: bool) -> bool {
         if msg.is_empty() {
             return false;
         }
 
         self.error_log[self.error_log_index] = msg;
-        self.error_log_warning[self.error_log_index] = warning;
         self.error_log_index = (self.error_log_index + 1) % self.error_log.len();
         self.error_log_count = self.error_log.len().min(self.error_log_count + 1);
         true
@@ -268,25 +257,16 @@ pub fn error_log_add(ctx: &mut Context, state: &mut State, err: apperr::Error) {
     }
 }
 
-pub fn warning_log_add(ctx: &mut Context, state: &mut State, msg: &str) {
-    if state.add_warning(msg) {
-        ctx.needs_rerender();
-    }
-}
-
 pub fn draw_error_log(ctx: &mut Context, state: &mut State) {
-    let off = state.error_log_index + state.error_log.len() - state.error_log_count;
-    let all_warnings = (0..state.error_log_count)
-        .all(|i| state.error_log_warning[(off + i) % state.error_log.len()]);
-    let title = if all_warnings { LocId::WarningDialogTitle } else { LocId::ErrorDialogTitle };
-
-    ctx.modal_begin("error", loc(title));
+    ctx.modal_begin("error", loc(LocId::ErrorDialogTitle));
     ctx.attr_background_rgba(ctx.indexed(IndexedColor::Red));
     ctx.attr_foreground_rgba(ctx.indexed(IndexedColor::BrightWhite));
     {
         ctx.block_begin("content");
         ctx.attr_padding(Rect::three(0, 2, 1));
         {
+            let off = state.error_log_index + state.error_log.len() - state.error_log_count;
+
             for i in 0..state.error_log_count {
                 let idx = (off + i) % state.error_log.len();
                 let msg = &state.error_log[idx][..];

@@ -291,15 +291,9 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
     }
 
     for (p, goto) in &paths {
-        let truncated = {
-            let doc = state.documents.add_file_path(p)?;
-            if let Some(goto) = goto {
-                doc.cursor_move_to_goto(*goto);
-            }
-            doc.view.buffer.borrow().file_was_truncated()
-        };
-        if truncated {
-            state.add_warning(loc(LocId::FileLoadTruncatedWarning));
+        let doc = state.documents.add_file_path(p)?;
+        if let Some(goto) = goto {
+            doc.cursor_move_to_goto(*goto);
         }
     }
 
@@ -318,16 +312,10 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
 // (may exit early) and before `switch_modes` (needs a console stdin).
 fn handle_stdin(state: &mut State) -> apperr::Result<()> {
     if let Some(mut file) = sys::reopen_stdin_if_redirected()? {
-        let truncated = {
-            let doc = state.documents.add_untitled()?;
-            let mut tb = doc.view.buffer.borrow_mut();
-            tb.read_file(&mut file, None)?;
-            tb.mark_as_dirty();
-            tb.file_was_truncated()
-        };
-        if truncated {
-            state.add_warning(loc(LocId::FileLoadTruncatedWarning));
-        }
+        let doc = state.documents.add_untitled()?;
+        let mut tb = doc.view.buffer.borrow_mut();
+        doc.wants_buffer_full_warning = tb.read_file(&mut file, None)?;
+        tb.mark_as_dirty();
     } else if state.documents.len() == 0 {
         // No files were passed, and stdin is not redirected.
         state.documents.add_untitled()?;
@@ -387,6 +375,24 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     }
     if ctx.clipboard_ref().wants_host_sync() {
         draw_handle_clipboard_change(ctx, state);
+    }
+    if let Some(doc) = state.documents.active_mut()
+        && doc.wants_buffer_full_warning
+    {
+        ctx.modal_begin("truncated", loc(LocId::WarningDialogTitle));
+        ctx.block_begin("description");
+        ctx.attr_padding(Rect::three(1, 2, 1));
+        ctx.label("filename", &doc.filename);
+        ctx.attr_overflow(Overflow::TruncateTail);
+        ctx.label("reason", loc(LocId::FileLoadTruncatedWarning));
+        ctx.label("consequence", loc(LocId::FileLoadTruncatedSave));
+        ctx.block_end();
+        let ok = ctx.button("ok", loc(LocId::Ok), ButtonStyle::default());
+        ctx.attr_position(Position::Center);
+        ctx.inherit_focus();
+        if ctx.modal_end() || ok {
+            doc.wants_buffer_full_warning = false;
+        }
     }
     if state.error_log_count != 0 {
         draw_error_log(ctx, state);

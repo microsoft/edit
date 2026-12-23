@@ -24,6 +24,7 @@ pub struct Document {
     pub file_id: Option<sys::FileId>,
     pub new_file_counter: usize,
     pub language_override: Option<Option<&'static Language>>,
+    pub wants_buffer_full_warning: bool,
 }
 
 impl Document {
@@ -53,7 +54,7 @@ impl Document {
 
         {
             let mut tb = self.view.buffer.borrow_mut();
-            tb.read_file(&mut file, encoding)?;
+            self.wants_buffer_full_warning = tb.read_file(&mut file, encoding)?;
         }
 
         if let Ok(id) = sys::file_id(None, path) {
@@ -192,6 +193,7 @@ impl DocumentManager {
             file_id: None,
             new_file_counter: 0,
             language_override: None,
+            wants_buffer_full_warning: false,
         };
         self.gen_untitled_name(&mut doc);
 
@@ -228,20 +230,19 @@ impl DocumentManager {
             return Ok(doc);
         }
 
-        let view = Self::create_view()?;
-        if let Some(file) = &mut file {
-            view.buffer.borrow_mut().read_file(file, None)?;
-        }
-
         let mut doc = Document {
-            view,
+            view: Self::create_view()?,
             path: None,
             dir: None,
             filename: Default::default(),
             file_id,
             new_file_counter: 0,
             language_override: None,
+            wants_buffer_full_warning: false,
         };
+        if let Some(file) = &mut file {
+            doc.wants_buffer_full_warning = doc.view.buffer.borrow_mut().read_file(file, None)?;
+        }
         doc.set_path(path);
 
         if let Some(active) = self.active()
