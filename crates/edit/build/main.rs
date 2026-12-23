@@ -111,9 +111,9 @@ fn configure_icu(target_os: TargetOs) {
     println!("cargo::rustc-env=EDIT_CFG_ICUUC_SONAME={icuuc_soname}");
     println!("cargo::rerun-if-env-changed=EDIT_CFG_ICUI18N_SONAME");
     println!("cargo::rustc-env=EDIT_CFG_ICUI18N_SONAME={icui18n_soname}");
-    println!("cargo::rerun-if-env-changed=EDIT_CFG_ICU_EXPORT_PREFIX");
+    println!("cargo::rerun-if-env-changed=EDIT_CFG_ICU_CPP_EXPORTS");
     println!("cargo::rustc-env=EDIT_CFG_ICU_EXPORT_PREFIX={icu_export_prefix}");
-    println!("cargo::rerun-if-env-changed=EDIT_CFG_ICU_EXPORT_SUFFIX");
+    println!("cargo::rerun-if-env-changed=EDIT_CFG_ICU_RENAMING_VERSION");
     println!("cargo::rustc-env=EDIT_CFG_ICU_EXPORT_SUFFIX={icu_export_suffix}");
     println!("cargo::rerun-if-env-changed=EDIT_CFG_ICU_RENAMING_AUTO_DETECT");
     println!("cargo::rustc-check-cfg=cfg(edit_icu_renaming_auto_detect)");
