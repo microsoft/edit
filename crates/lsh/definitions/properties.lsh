@@ -33,7 +33,7 @@
 #[path = "**/*.target"]
 #[path = "**/*.timer"]
 pub fn properties() {
-    if /\[[^\[\]]+\]/ {
+    if /\[[^\]]+\]/ {
         yield meta.header;
     }
 
