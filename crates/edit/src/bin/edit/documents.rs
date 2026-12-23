@@ -101,7 +101,7 @@ impl Document {
         if let Some(path) = &self.path {
             let settings = Settings::borrow();
             if let Some(lang) = process_file_associations(&settings.file_associations, path) {
-                return Some(lang);
+                return lang;
             }
             if let Some(lang) = process_file_associations(FILE_ASSOCIATIONS, path) {
                 return Some(lang);
