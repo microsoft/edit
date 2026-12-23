@@ -757,7 +757,7 @@ impl TextBuffer {
         self.buffer.clear();
 
         let done = read == 0;
-        if self.encoding == "UTF-8" {
+        if self.encoding.starts_with("UTF-8") {
             self.read_file_as_utf8(file, buf, first_chunk_len, done)?;
         } else {
             self.read_file_with_icu(file, buf, first_chunk_len, done)?;
