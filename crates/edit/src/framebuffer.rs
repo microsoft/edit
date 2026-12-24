@@ -161,6 +161,17 @@ impl Framebuffer {
         if lightness[0] > lightness[1] {
             self.auto_colors.swap(0, 1);
         }
+
+        self.invalidate();
+    }
+
+    /// Forces the next frame to be rendered in full, e.g. after the palette changed.
+    fn invalidate(&mut self) {
+        let front = &mut self.buffers[self.frame_counter & 1];
+        // Trigger a full redraw. (Yes, it's a hack.)
+        front.fg_bitmap.fill(StraightRgba::from_rgba(0x01000000));
+        // Trigger a cursor update as well, just to be sure.
+        front.cursor = Cursor::new_invalid();
     }
 
     /// Begins a new frame with the given `size`.
@@ -177,11 +188,7 @@ impl Framebuffer {
                 buffer.attributes = AttributeBuffer::new(size);
             }
 
-            let front = &mut self.buffers[self.frame_counter & 1];
-            // Trigger a full redraw. (Yes, it's a hack.)
-            front.fg_bitmap.fill(StraightRgba::from_rgba(0x01000000));
-            // Trigger a cursor update as well, just to be sure.
-            front.cursor = Cursor::new_invalid();
+            self.invalidate();
         }
 
         self.frame_counter = self.frame_counter.wrapping_add(1);
@@ -1024,5 +1031,36 @@ impl Cursor {
 
     const fn new_disabled() -> Self {
         Self { pos: Point { x: -1, y: -1 }, overtype: false }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::scratch_arena;
+
+    #[test]
+    fn set_indexed_colors_repaints_everything() {
+        let scratch = scratch_arena(None);
+        let size = Size { width: 8, height: 2 };
+        let mut fb = Framebuffer::new();
+
+        fb.flip(size);
+        fb.replace_text(0, 0, size.width, "hello");
+        assert!(!fb.render(&scratch).is_empty());
+
+        // Identical frames produce no output.
+        fb.flip(size);
+        fb.replace_text(0, 0, size.width, "hello");
+        assert!(fb.render(&scratch).is_empty());
+
+        // A palette change must repaint the whole screen.
+        let mut colors = DEFAULT_THEME;
+        colors[IndexedColor::Foreground as usize] = StraightRgba::from_rgba(0xffffffff);
+        colors[IndexedColor::Background as usize] = StraightRgba::from_rgba(0x000000ff);
+        fb.set_indexed_colors(colors);
+        fb.flip(size);
+        fb.replace_text(0, 0, size.width, "hello");
+        assert!(!fb.render(&scratch).is_empty());
     }
 }

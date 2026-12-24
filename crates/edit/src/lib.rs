@@ -27,6 +27,7 @@ pub mod json;
 pub mod lsh;
 pub mod maybe_owned;
 pub mod oklab;
+pub mod palette;
 pub mod path;
 pub mod simd;
 pub mod sys;
