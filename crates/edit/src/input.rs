@@ -9,6 +9,7 @@
 use std::mem;
 
 use crate::helpers::{CoordType, Point, Size};
+use crate::palette::{self, Palette};
 use crate::vt;
 
 /// Represents a key/modifier combination.
@@ -272,6 +273,8 @@ pub struct Parser {
     x10_mouse_want: bool,
     x10_mouse_buf: [char; 3],
     x10_mouse_len: usize,
+    palette: Palette,
+    palette_changed: bool,
 }
 
 impl Parser {
@@ -285,7 +288,26 @@ impl Parser {
             x10_mouse_want: false,
             x10_mouse_buf: ['\0'; 3],
             x10_mouse_len: 0,
+            palette: Palette::new(),
+            palette_changed: false,
         }
+    }
+
+    /// Returns `true` if the terminal notified us that its color palette changed
+    /// since the last call. This requires mode 2031 to be enabled.
+    pub fn take_palette_changed(&mut self) -> bool {
+        mem::replace(&mut self.palette_changed, false)
+    }
+
+    /// Returns the terminal's color palette if all of its colors were received,
+    /// and resets the collection for the next query.
+    pub fn take_palette(&mut self) -> Option<palette::Colors> {
+        if !self.palette.is_complete() {
+            return None;
+        }
+        let colors = self.palette.colors();
+        self.palette.reset();
+        Some(colors)
     }
 
     /// Takes an [`vt::Stream`] and returns a [`Stream`]
@@ -448,8 +470,19 @@ impl<'input> Iterator for Stream<'_, '_, 'input> {
                         'M' if csi.param_count == 0 => {
                             self.parser.x10_mouse_want = true;
                         }
+                        'n' if csi.private_byte == '?'
+                            && csi.param_count > 0
+                            && csi.params[0] == 997 =>
+                        {
+                            // The terminal's color palette changed (mode 2031).
+                            self.parser.palette.reset();
+                            self.parser.palette_changed = true;
+                        }
                         _ => {}
                     }
+                }
+                vt::Token::Osc { data, partial } => {
+                    self.parser.palette.handle_osc(data, partial);
                 }
                 _ => {}
             }
@@ -589,5 +622,90 @@ impl<'input> Stream<'_, '_, 'input> {
         mouse.modifiers |= if (btn & CTRL) != 0 { kbmod::CTRL } else { kbmod::NONE };
 
         Some(Input::Mouse(mouse))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vt;
+
+    #[test]
+    fn detects_palette_update_notifications() {
+        let mut parser = Parser::new();
+        let mut vt_parser = vt::Parser::new();
+
+        for notification in ["\x1b[?997;1n", "\x1b[?997;2n"] {
+            {
+                let stream = vt_parser.parse(notification);
+                let mut inputs = parser.parse(stream);
+                assert!(inputs.next().is_none());
+            }
+            assert!(parser.take_palette_changed());
+            assert!(!parser.take_palette_changed());
+        }
+
+        // Other private CSI sequences must not be mistaken for a notification.
+        {
+            let stream = vt_parser.parse("\x1b[?62;1c\x1b[?25l\x1b[?1;2n");
+            let mut inputs = parser.parse(stream);
+            assert!(inputs.next().is_none());
+        }
+        assert!(!parser.take_palette_changed());
+    }
+
+    #[test]
+    fn collects_palette_replies_across_reads() {
+        let mut parser = Parser::new();
+        let mut vt_parser = vt::Parser::new();
+
+        let mut replies = String::new();
+        for index in 0..16 {
+            replies.push_str(&format!("\x1b]4;{index};rgb:{index:02x}/00/00\x07"));
+        }
+        replies.push_str("\x1b]10;rgb:ff/ff/ff\x07\x1b]11;rgb:00/00/00\x07");
+
+        // Feed the replies in undersized chunks to exercise partial OSC sequences.
+        for chunk in replies.as_bytes().chunks(7) {
+            let chunk = std::str::from_utf8(chunk).unwrap();
+            {
+                let stream = vt_parser.parse(chunk);
+                let mut inputs = parser.parse(stream);
+                assert!(inputs.next().is_none());
+            }
+            if !chunk.ends_with('\x07') {
+                assert!(parser.take_palette().is_none());
+            }
+        }
+
+        let colors = parser.take_palette().unwrap();
+        assert_eq!(colors[3].to_rgba(), 0x030000ff);
+        assert_eq!(colors[15].to_rgba(), 0x0f0000ff);
+        assert_eq!(colors[0x10].to_rgba(), 0x000000ff);
+        assert_eq!(colors[0x11].to_rgba(), 0xffffffff);
+        assert!(parser.take_palette().is_none());
+    }
+
+    #[test]
+    fn palette_replies_do_not_swallow_input() {
+        let mut parser = Parser::new();
+        let mut vt_parser = vt::Parser::new();
+
+        {
+            let stream = vt_parser.parse("a\x1b[?997;1n\x1b]4;1;rgb:be/2c/21\x07b");
+            let mut inputs = parser.parse(stream);
+            match inputs.next() {
+                Some(Input::Text(text)) => assert_eq!(text, "a"),
+                _ => panic!("expected text input"),
+            }
+            match inputs.next() {
+                Some(Input::Text(text)) => assert_eq!(text, "b"),
+                _ => panic!("expected text input"),
+            }
+            assert!(inputs.next().is_none());
+        }
+
+        assert!(parser.take_palette_changed());
+        assert!(parser.take_palette().is_none());
     }
 }
