@@ -118,7 +118,8 @@ fn run() -> apperr::Result<()> {
     #[cfg(feature = "debug-latency")]
     let mut last_latency_width = 0;
 
-    let mut file_check = FileCheckTimer::new(Instant::now(), Duration::from_millis(500));
+    let mut file_check = FileCheckDebounce::new();
+    let mut file_watcher = sys::FileWatcher::default();
 
     loop {
         #[cfg(feature = "debug-latency")]
@@ -130,9 +131,11 @@ fn run() -> apperr::Result<()> {
         let native_focus;
         {
             let scratch = scratch_arena(None);
-            let file_timeout = file_check.timeout(state.documents.has_files(), Instant::now());
+            let file_timeout = file_check.timeout(Instant::now());
             let read_timeout = vt_parser.read_timeout().min(tui.read_timeout()).min(file_timeout);
-            let Some((resize, input, focus)) = sys::read_stdin(&scratch, read_timeout) else {
+            let watcher = file_check.wants_notifications().then_some(&mut file_watcher);
+            let Some((resize, input, focus)) = sys::read_stdin(&scratch, read_timeout, watcher)
+            else {
                 break;
             };
             native_focus = focus;
@@ -171,8 +174,13 @@ fn run() -> apperr::Result<()> {
         if let Some(focused) = input_parser.take_focus_change().or(native_focus) {
             file_check.set_focus(focused, Instant::now());
         }
-        if file_check.is_due(state.documents.has_files(), Instant::now()) {
-            file_check.checked(Instant::now());
+        // This must come before the check below, or else we may miss changes in between.
+        if file_watcher.take_changed()
+            | (file_check.focused && file_watcher.sync(state.documents.paths()))
+        {
+            file_check.notify(Instant::now());
+        }
+        if file_check.is_due(Instant::now()) {
             let mut changed = false;
             for (path, result) in state.documents.check_for_changes() {
                 match result {
@@ -188,6 +196,7 @@ fn run() -> apperr::Result<()> {
                     Ok(documents::DiskChange::None) => {}
                 }
             }
+            file_check.checked(Instant::now(), state.documents.has_pending_reloads());
             if changed {
                 draw(&mut tui, None, &mut state);
             }
@@ -268,71 +277,67 @@ fn run() -> apperr::Result<()> {
     Ok(())
 }
 
-/// Pauses file checks while the terminal is unfocused and checks immediately on activation.
-/// Terminals without focus reporting remain focused, preserving periodic checks.
-struct FileCheckTimer {
+/// Debounces checks for external file changes.
+///
+/// This is not a polling timer: Without a trigger, no check is scheduled and we never wake up.
+/// Checks are triggered by [`sys::FileWatcher`], and by activating the terminal.
+///
+/// Notifications tell us that something has changed, but not that the writer is done.
+/// They need to be debounced, because:
+/// * Many programs truncate a file before writing it. If we reloaded it right away, we'd show
+///   an empty or partial file and lose the cursor position. So, we wait until two checks in a row
+///   yield the same file version. The second one needs a delay, as there may be no further
+///   notification once the file is complete.
+/// * Saving a file usually results in multiple notifications. On Windows, we also get them for
+///   unrelated files in the same directory. This coalesces them into a single check.
+///
+/// Everything is paused while the terminal is unfocused.
+/// Terminals without focus reporting are always considered focused.
+struct FileCheckDebounce {
     focused: bool,
-    interval: Duration,
-    next_check: Instant,
+    next_check: Option<Instant>,
 }
 
-impl FileCheckTimer {
-    fn new(now: Instant, interval: Duration) -> Self {
-        Self { focused: true, interval, next_check: now + interval }
+impl FileCheckDebounce {
+    /// Delay between a notification and the check, and between the two checks for stability.
+    const SETTLE: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self { focused: true, next_check: None }
     }
 
     fn set_focus(&mut self, focused: bool, now: Instant) {
         self.focused = focused;
         if focused {
             // Even if focus was lost and regained in a single input batch, check now.
-            self.next_check = now;
+            self.next_check = Some(now);
         }
     }
 
-    fn timeout(&self, has_files: bool, now: Instant) -> Duration {
-        if self.focused && has_files {
-            self.next_check.saturating_duration_since(now)
-        } else {
-            Duration::MAX
+    /// Whether to listen for notifications. If a check is imminent anyway, there's no need to.
+    /// This limits how often we wake up if there's a lot of activity in a directory.
+    fn wants_notifications(&self) -> bool {
+        self.focused && self.next_check.is_none()
+    }
+
+    fn notify(&mut self, now: Instant) {
+        // Don't postpone checks, or else a constant stream of notifications would prevent them.
+        self.next_check.get_or_insert(now + Self::SETTLE);
+    }
+
+    fn timeout(&self, now: Instant) -> Duration {
+        match self.next_check {
+            Some(next) if self.focused => next.saturating_duration_since(now),
+            _ => Duration::MAX,
         }
     }
 
-    fn is_due(&self, has_files: bool, now: Instant) -> bool {
-        self.focused && has_files && now >= self.next_check
+    fn is_due(&self, now: Instant) -> bool {
+        self.focused && self.next_check.is_some_and(|next| now >= next)
     }
 
-    fn checked(&mut self, now: Instant) {
-        self.next_check = now + self.interval;
-    }
-}
-
-#[cfg(test)]
-mod file_check_tests {
-    use super::*;
-
-    #[test]
-    fn checks_only_when_focused_and_rechecks_immediately_on_activation() {
-        let now = Instant::now();
-        let interval = Duration::from_millis(500);
-        let mut timer = FileCheckTimer::new(now, interval);
-
-        assert_eq!(timer.timeout(true, now), interval);
-        assert!(!timer.is_due(true, now));
-        assert!(!timer.is_due(false, now + interval));
-        assert_eq!(timer.timeout(false, now), Duration::MAX);
-
-        timer.set_focus(false, now + Duration::from_millis(100));
-        assert_eq!(timer.timeout(true, now + interval), Duration::MAX);
-        assert!(!timer.is_due(true, now + interval * 10));
-
-        let activated = now + interval * 10;
-        timer.set_focus(true, activated);
-        assert_eq!(timer.timeout(true, activated), Duration::ZERO);
-        assert!(timer.is_due(true, activated));
-        timer.checked(activated);
-        assert!(!timer.is_due(true, activated));
-        assert_eq!(timer.timeout(true, activated), interval);
-        assert!(timer.is_due(true, activated + interval));
+    fn checked(&mut self, now: Instant, pending: bool) {
+        self.next_check = pending.then(|| now + Self::SETTLE);
     }
 }
 
@@ -732,7 +737,8 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         // We explicitly set a high read timeout, because we're not
         // waiting for user keyboard input. If we encounter a lone ESC,
         // it's unlikely to be from a ESC keypress, but rather from a VT sequence.
-        let Some((resize, input, _)) = sys::read_stdin(&scratch, Duration::from_secs(3)) else {
+        let Some((resize, input, _)) = sys::read_stdin(&scratch, Duration::from_secs(3), None)
+        else {
             break;
         };
 
@@ -817,4 +823,50 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
     }
 
     RestoreModes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTLE: Duration = FileCheckDebounce::SETTLE;
+
+    #[test]
+    fn checks_only_when_focused_and_rechecks_immediately_on_activation() {
+        let now = Instant::now();
+        let mut debounce = FileCheckDebounce::new();
+
+        debounce.notify(now);
+        debounce.set_focus(false, now);
+        assert_eq!(debounce.timeout(now + SETTLE), Duration::MAX);
+        assert!(!debounce.is_due(now + SETTLE));
+        assert!(!debounce.wants_notifications());
+
+        let activated = now + SETTLE * 10;
+        debounce.set_focus(true, activated);
+        assert_eq!(debounce.timeout(activated), Duration::ZERO);
+        assert!(debounce.is_due(activated));
+    }
+
+    #[test]
+    fn checks_only_when_notified() {
+        let now = Instant::now();
+        let mut debounce = FileCheckDebounce::new();
+        // No polling.
+        assert_eq!(debounce.timeout(now), Duration::MAX);
+        assert!(debounce.wants_notifications());
+
+        debounce.notify(now);
+        assert_eq!(debounce.timeout(now), SETTLE);
+        assert!(!debounce.wants_notifications());
+        debounce.notify(now + SETTLE / 2);
+        assert!(debounce.is_due(now + SETTLE));
+
+        // Once more, to see if the file is stable, and then never again.
+        debounce.checked(now, true);
+        assert_eq!(debounce.timeout(now), SETTLE);
+        debounce.checked(now, false);
+        assert_eq!(debounce.timeout(now), Duration::MAX);
+        assert!(debounce.wants_notifications());
+    }
 }

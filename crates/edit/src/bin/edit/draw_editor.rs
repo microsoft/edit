@@ -325,20 +325,6 @@ pub fn draw_handle_external_change_warning(ctx: &mut Context, state: &mut State)
     }
 }
 
-#[cfg(test)]
-mod warning_tests {
-    use super::warning_lines;
-
-    #[test]
-    fn wraps_wide_characters_and_long_words() {
-        assert_eq!(warning_lines("Hello 世界!", 6), ["Hello ", "世界!"]);
-        assert_eq!(warning_lines("abcdefgh", 3), ["abc", "def", "gh"]);
-        assert_eq!(warning_lines("line one\nline two", 8), ["line one", "line two"]);
-        assert_eq!(warning_lines("路径/文件", 4), ["路径", "/文", "件"]);
-        assert_eq!(warning_lines("ab\n\ncd", 2), ["ab", "", "cd"]);
-    }
-}
-
 pub fn draw_handle_wants_close(ctx: &mut Context, state: &mut State) {
     let Some(doc) = state.documents.active() else {
         state.wants_close = false;
@@ -484,4 +470,18 @@ fn validate_goto_point(line: &str) -> Option<Point> {
         return None;
     }
     Some(Point { x: coords[0], y: coords[1] })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::warning_lines;
+
+    #[test]
+    fn wraps_wide_characters_and_long_words() {
+        assert_eq!(warning_lines("Hello 世界!", 6), ["Hello ", "世界!"]);
+        assert_eq!(warning_lines("abcdefgh", 3), ["abc", "def", "gh"]);
+        assert_eq!(warning_lines("line one\nline two", 8), ["line one", "line two"]);
+        assert_eq!(warning_lines("路径/文件", 4), ["路径", "/文", "件"]);
+        assert_eq!(warning_lines("ab\n\ncd", 2), ["ab", "", "cd"]);
+    }
 }

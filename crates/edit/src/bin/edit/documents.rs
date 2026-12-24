@@ -82,6 +82,7 @@ impl Document {
             return Ok(DiskChange::None);
         }
         if self.buffer.borrow().is_dirty() {
+            self.pending_version = None;
             if !self.conflict_reported {
                 self.conflict_reported = true;
                 return Ok(DiskChange::Conflict);
@@ -90,6 +91,7 @@ impl Document {
         }
         // A missing file may be in the middle of an atomic replacement. Retry later.
         if version.is_none() {
+            self.pending_version = None;
             return Ok(DiskChange::None);
         }
         // Wait for the same version on two polls, so an in-place formatter's
@@ -98,6 +100,8 @@ impl Document {
             self.pending_version = version;
             return Ok(DiskChange::None);
         }
+        // If this fails, don't retry until the next notification.
+        self.pending_version = None;
         match self.reread(None) {
             Ok(()) => Ok(DiskChange::Reloaded),
             Err(_) if self.conflict_reported => Ok(DiskChange::None),
@@ -223,8 +227,14 @@ impl DocumentManager {
         self.list.len()
     }
 
-    pub fn has_files(&self) -> bool {
-        self.list.iter().any(|doc| doc.path.is_some())
+    pub fn paths(&self) -> impl Iterator<Item = &Path> + Clone {
+        self.list.iter().filter_map(|doc| doc.path.as_deref())
+    }
+
+    /// Returns `true` if a changed file will be reloaded once it's stable,
+    /// which requires another call to [`Self::check_for_changes`].
+    pub fn has_pending_reloads(&self) -> bool {
+        self.list.iter().any(|doc| doc.pending_version.is_some())
     }
 
     #[inline]
@@ -481,8 +491,9 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
 
     static NEXT_FILE: AtomicUsize = AtomicUsize::new(0);
 
@@ -564,8 +575,11 @@ mod tests {
         manager.add_file_path(&file2.0).unwrap();
         manager.add_untitled().unwrap();
         fs::write(&file1.0, "first changed and longer").unwrap();
+        assert!(!manager.has_pending_reloads());
         assert!(manager.check_for_changes().is_empty());
+        assert!(manager.has_pending_reloads());
         let results = manager.check_for_changes();
+        assert!(!manager.has_pending_reloads());
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].0, file1.0);
         assert_eq!(results[0].1.as_ref().unwrap(), &DiskChange::Reloaded);
@@ -586,6 +600,23 @@ mod tests {
         assert!(doc.buffer.borrow().is_dirty());
         assert!(doc.save(None).is_err());
         assert_eq!(fs::read(&file.0).unwrap(), b"external edit");
+    }
+
+    #[test]
+    fn reloads_after_kept_changes_were_undone() {
+        let file = TestFile::new("saved text");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+        doc.buffer.borrow_mut().mark_as_dirty();
+        fs::write(&file.0, "external edit").unwrap();
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Conflict);
+        assert!(!manager.has_pending_reloads());
+
+        manager.active_mut().unwrap().buffer.borrow_mut().mark_as_clean();
+        assert!(manager.check_for_changes().is_empty());
+        assert!(manager.has_pending_reloads());
+        assert_eq!(manager.check_for_changes()[0].1.as_ref().unwrap(), &DiskChange::Reloaded);
+        assert!(!manager.has_pending_reloads());
     }
 
     #[test]

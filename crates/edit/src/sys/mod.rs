@@ -5,6 +5,7 @@
 
 #[cfg(unix)]
 mod unix;
+mod watcher;
 #[cfg(windows)]
 mod windows;
 
@@ -13,5 +14,6 @@ pub use std::fs::canonicalize;
 
 #[cfg(unix)]
 pub use unix::*;
+pub use watcher::FileWatcher;
 #[cfg(windows)]
 pub use windows::*;

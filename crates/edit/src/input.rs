@@ -615,17 +615,13 @@ mod tests {
         let mut vt = vt::Parser::new();
         let mut parser = Parser::new();
         for (text, focused) in [("\x1b[O", false), ("\x1b[I", true)] {
-            let mut input = parser.parse(vt.parse(text));
-            assert!(input.next().is_none());
-            drop(input);
+            assert!(parser.parse(vt.parse(text)).next().is_none());
             assert_eq!(parser.take_focus_change(), Some(focused));
             assert_eq!(parser.take_focus_change(), None);
         }
 
         // The last focus event in a batch wins; focus tokens are not passed as keys.
-        let mut input = parser.parse(vt.parse("\x1b[O\x1b[I"));
-        assert!(input.next().is_none());
-        drop(input);
+        assert!(parser.parse(vt.parse("\x1b[O\x1b[I")).next().is_none());
         assert_eq!(parser.take_focus_change(), Some(true));
     }
 }
