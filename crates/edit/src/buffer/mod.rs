@@ -2684,8 +2684,14 @@ impl TextBuffer {
                 self.delete(CursorMovement::Grapheme, delta);
             } else {
                 // Indent the line. `self.cursor` is already at the level of indentation.
-                delta = self.tab_size_eval(curr_columns);
-                self.write_canon(b"\t");
+                // In overtype mode `write_canon` would replace the text that follows it.
+                let indent: &[u8] = if self.indent_with_tabs {
+                    b"\t"
+                } else {
+                    &TAB_WHITESPACE[..self.tab_size_eval(curr_columns) as usize]
+                };
+                delta = indent.len() as CoordType;
+                self.write_raw(indent);
             }
 
             // As the lines get unindented, the selection should shift with them.
@@ -4174,6 +4180,30 @@ mod tests {
             let before = buffer_state(&buf);
             buf.indent_change(direction);
             assert_round_trip(&mut buf, &before, expected);
+        }
+    }
+
+    // Indenting lines must not replace their text in overtype mode, and the selection must stay on the same text.
+    #[test]
+    fn test_indent_selection() {
+        for (indent_with_tabs, indented, selected) in
+            [(false, "    abc\n    def", "bc\n    d"), (true, "\tabc\n\tdef", "bc\n\td")]
+        {
+            for overtype in [false, true] {
+                let mut buf = prep_buffer("abc\ndef");
+                buf.set_indent_with_tabs(indent_with_tabs);
+                buf.set_overtype(overtype);
+                buf.cursor_move_to_logical(Point { x: 1, y: 0 });
+                buf.selection_update_logical(Point { x: 1, y: 1 });
+
+                let before = buffer_state(&buf);
+                buf.indent_change(1);
+                assert_eq!(buf.extract_user_selection(false).unwrap(), selected.as_bytes());
+                assert_round_trip(&mut buf, &before, indented);
+
+                buf.indent_change(-1);
+                assert_eq!(buffer_state(&buf), before);
+            }
         }
     }
 
