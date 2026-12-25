@@ -1,0 +1,64 @@
+#[display_name = "Ninja"]
+#[path = "**/*.ninja"]
+pub fn ninja() {
+    if /\s*#.*/ {
+        yield comment;
+        return;
+    }
+
+    if /\s+/ { yield other; }
+
+    // Checked before the keywords, so that e.g. "build.dir = x" is a variable.
+    if /([\w.-]+)\s*=/ {
+        yield $1 as variable;
+        yield keyword.other;
+    } else if /build\>/ {
+        yield keyword.other;
+        until /$/ {
+            yield other;
+            if /\|[|@]?/ {
+                yield keyword.other;
+            } else if /:/ {
+                yield keyword.other;
+                if /\s*([\w.-]+)/ {
+                    yield $1 as method;
+                }
+            } else if /\$/ {
+                ninja_escape();
+            }
+            yield other;
+        }
+        return;
+    } else if /(?:rule|pool)\>/ {
+        yield keyword.other;
+        if /\s+([\w.-]+)/ {
+            yield $1 as method;
+        }
+    } else if /default\>/ {
+        yield keyword.other;
+    } else if /(?:include|subninja)\>/ {
+        yield keyword.preprocessor;
+    }
+
+    until /$/ {
+        yield other;
+        if /\$/ {
+            ninja_escape();
+        }
+        yield other;
+    }
+}
+
+// Handles whatever follows a `$`. The `$` itself is matched by the caller,
+// because `until` loops don't look inside function calls for characters to stop at.
+fn ninja_escape() {
+    if /[\$ :]/ {
+        yield constant.language;
+    } else if /\{[\w.-]+\}|[\w-]+/ {
+        yield variable;
+    } else if /$/ {
+        // Line continuation
+        yield keyword.other;
+        await input;
+    }
+}

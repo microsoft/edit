@@ -1,0 +1,31 @@
+# Comments extend to the end of the line.
+ninja_required_version = 1.11
+builddir = out
+cflags = -O2 -Wall
+ldflags = -L${builddir}/lib
+
+pool link_pool
+  depth = 4
+
+rule cc
+  command = gcc $cflags -MD -MF $out.d -c $in -o $out
+  depfile = $out.d
+  deps = gcc
+  description = CC $out
+
+rule link
+  command = gcc $ldflags -o $out $in $
+      -lm
+  pool = link_pool
+
+build out/main.o: cc src/main.c | include/config.h || gen
+build out/my$ file.o: cc src/my$ file.c
+build out/c$:drive.o | out/c.map: cc src/price$$.c
+  cflags = $cflags -DNAME=${name.suffix}
+build app: link out/main.o out/my$ file.o $
+    out/c$:drive.o |@ lint
+build gen lint: phony
+
+default app
+include rules.ninja
+subninja sub/build.ninja
