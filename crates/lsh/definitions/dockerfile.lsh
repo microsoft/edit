@@ -1,0 +1,170 @@
+#[display_name = "Dockerfile"]
+#[path = "**/Dockerfile"]
+#[path = "**/Dockerfile.*"]
+#[path = "**/*.dockerfile"]
+#[path = "**/Containerfile"]
+#[path = "**/Containerfile.*"]
+#[path = "**/*.containerfile"]
+pub fn dockerfile() {
+    if /\s*#\s*(?i:syntax|escape|check)\s*=.*/ {
+        // NOTE: Parser directives are only valid at the top of the file, which we can't track.
+        yield keyword.preprocessor;
+        return;
+    } else if /\s*#.*/ {
+        yield comment;
+        return;
+    }
+
+    if /\s+/ { yield other; }
+
+    if /(?i:from)\>/ {
+        yield keyword.other;
+        docker_flags();
+        until /$/ {
+            yield other;
+            if /(?i:as)\>/ {
+                yield keyword.other;
+                if /\s+[\w.-]+/ { yield method; }
+            } else if /\\$/ {
+                yield other;
+                docker_continuation();
+            } else if /\$(?:\{[^}]+\}|[A-Za-z_]\w*)/ {
+                yield variable;
+            } else if /[^\s\\$]+/ {
+                // Gobble whole words, so that only a standalone "AS" is a keyword.
+            }
+            yield other;
+        }
+        return;
+    } else if /(?i:arg|env|label)\>/ {
+        yield keyword.other;
+        // ARG NAME, ENV NAME value (legacy form), or the first NAME=value pair.
+        if /\s+([\w.-]+)/ { yield $1 as variable; }
+        until /$/ {
+            yield other;
+            if /([\w.-]+)=/ {
+                yield $1 as variable;
+            } else if /\\$/ {
+                yield other;
+                docker_continuation();
+            } else if /\\./ {
+            } else if /'/ {
+                docker_single_quote_string();
+            } else if /"/ {
+                docker_double_quote_string();
+            } else if /\$(?:\{[^}]+\}|[A-Za-z_]\w*)/ {
+                yield variable;
+            } else if /[^\s\\$"'=]+/ {
+            }
+            yield other;
+        }
+        return;
+    } else if /(?i:healthcheck)\>/ {
+        yield keyword.other;
+        docker_flags();
+        if /\s+((?i:cmd|none))\>/ { yield $1 as keyword.other; }
+    } else if /(?i:onbuild)\>/ {
+        yield keyword.other;
+        if /\s+((?i:add|arg|cmd|copy|entrypoint|env|expose|healthcheck|label|run|shell|stopsignal|user|volume|workdir))\>/ {
+            yield $1 as keyword.other;
+            docker_flags();
+        }
+    } else if /(?i:add|cmd|copy|entrypoint|expose|maintainer|run|shell|stopsignal|user|volume|workdir)\>/ {
+        yield keyword.other;
+        docker_flags();
+    }
+
+    until /$/ {
+        yield other;
+        if /\\$/ {
+            yield other;
+            docker_continuation();
+        } else if /\\./ {
+            // Escape sequences, including \$ and \".
+        } else if /'/ {
+            docker_single_quote_string();
+        } else if /"/ {
+            docker_double_quote_string();
+        } else if /<<-\s*["']?EOF\>["']?.*/ {
+            // NOTE: Only the "EOF" delimiter is supported, because regexes have no backreferences
+            // to match an arbitrary delimiter. Other heredocs are highlighted as regular lines.
+            // With <<- the terminator may be indented with tabs.
+            yield other;
+            loop {
+                await input;
+                if /\t*EOF$/ { yield other; break; }
+                if /.*/ {}
+                yield string;
+            }
+        } else if /<<\s*["']?EOF\>["']?.*/ {
+            yield other;
+            loop {
+                await input;
+                if /EOF$/ { yield other; break; }
+                if /.*/ {}
+                yield string;
+            }
+        } else if /\$(?:\{[^}]+\}|\(\([^)]*\)\)|\([^)]*\)|[A-Za-z_]\w*|\d+|[#?*!@$-])/ {
+            // $var, ${var:-default}, and shell expansions in RUN like $(cmd).
+            yield variable;
+        } else if /[^\s\\$"'<]+/ {
+            // Gobble whole words, so that quotes or "<<" inside a word aren't special.
+        }
+        yield other;
+    }
+}
+
+// Flags such as --platform=$BUILDPLATFORM or --mount=type=cache,target=/root/.cache
+// that immediately follow an instruction, possibly across continuation lines.
+fn docker_flags() {
+    loop {
+        if /\s+(--[\w-]+)/ {
+            yield $1 as storage.annotation;
+            yield other;
+            // The loop implicitly skips the rest of the flag's value, up to the next whitespace.
+            if /=(\$(?:\{[^}]+\}|[A-Za-z_]\w*))/ {
+                yield $1 as variable;
+            }
+        } else if /\s*\\$/ {
+            yield other;
+            docker_continuation();
+        } else {
+            break;
+        }
+    }
+}
+
+fn docker_continuation() {
+    // Comment lines within a continued instruction are ignored by the builder.
+    loop {
+        await input;
+        if /\s*#.*/ {
+            yield comment;
+        } else {
+            break;
+        }
+    }
+}
+
+// Strings may continue onto the next line via a trailing backslash, but otherwise end at the end of the line.
+fn docker_single_quote_string() {
+    loop {
+        yield string;
+        if /'/ { yield string; break; }
+        else if /\\$/ { yield string; await input; }
+        else if /[^'\\]+|\\/ {}
+        else { break; }
+    }
+}
+
+fn docker_double_quote_string() {
+    loop {
+        yield string;
+        if /"/ { yield string; break; }
+        else if /\\$/ { yield string; await input; }
+        else if /\\./ {}
+        else if /\$(?:\{[^}]+\}|\(\([^)]*\)\)|\([^)]*\)|[A-Za-z_]\w*|\d+|[#?*!@$-])/ { yield variable; }
+        else if /[^"\\$]+|\$/ {}
+        else { break; }
+    }
+}
