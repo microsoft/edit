@@ -2338,16 +2338,13 @@ impl TextBuffer {
             return;
         }
 
+        let line_copy = clipboard.is_line_copy() && !single_line;
         let pos = self.cursor_logical_pos();
-        let at = if clipboard.is_line_copy() {
-            self.goto_line_start(self.cursor, pos.y)
-        } else {
-            self.cursor
-        };
+        let at = if line_copy { self.goto_line_start(self.cursor, pos.y) } else { self.cursor };
 
         self.write(data, at, true);
 
-        if clipboard.is_line_copy() {
+        if line_copy {
             self.cursor_move_to_logical(Point { x: pos.x, y: pos.y + 1 });
         }
     }
