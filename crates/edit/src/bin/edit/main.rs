@@ -448,8 +448,13 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     draw_editor(ctx, state);
     draw_statusbar(ctx, state);
 
-    // While the document is being saved via the file picker, hide the unsaved changes dialog.
-    if state.wants_close && state.wants_file_picker == StateFilePicker::None {
+    // While the document is being saved via the file picker, or while asking
+    // about external changes, hide the unsaved changes dialog.
+    if state.wants_close
+        && state.wants_file_picker == StateFilePicker::None
+        && !state.wants_overwrite_external
+        && state.external_change_warnings.is_empty()
+    {
         draw_handle_wants_close(ctx, state);
     }
     if state.wants_exit {
@@ -466,8 +471,7 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     }
     if state.wants_overwrite_external {
         draw_handle_overwrite_external(ctx, state);
-    }
-    if !state.external_change_warnings.is_empty() {
+    } else if !state.external_change_warnings.is_empty() {
         draw_handle_external_change_warning(ctx, state);
     }
     if state.wants_language_picker {

@@ -201,9 +201,8 @@ pub fn draw_handle_save(ctx: &mut Context, state: &mut State) {
                     ctx.needs_rerender();
                     return;
                 }
-                Err(err) => error_log_add(ctx, state, err.into()),
-                Ok(false) => {
-                    if let Err(err) = doc.save(None) {
+                res => {
+                    if let Err(err) = res.map_err(Into::into).and_then(|_| doc.save(None)) {
                         error_log_add(ctx, state, err);
                         // Don't keep trying to close the document (or exit) if it couldn't be saved.
                         state.wants_exit = false;
@@ -226,9 +225,10 @@ pub fn draw_handle_overwrite_external(ctx: &mut Context, state: &mut State) {
     ctx.modal_begin("external-change", loc(LocId::WarningDialogTitle));
     ctx.attr_background_rgba(ctx.indexed(IndexedColor::Yellow));
     ctx.attr_foreground_rgba(ctx.indexed(IndexedColor::Black));
+    // NOTE: This refers to the last node, so it must come before adding any children.
+    let contains_focus = ctx.contains_focus();
     draw_wrapped_warning(ctx, "description", loc(LocId::ExternalOverwriteDescription));
     ctx.attr_padding(Rect::three(1, 2, 1));
-    let contains_focus = ctx.contains_focus();
     ctx.table_begin("choices");
     ctx.inherit_focus();
     ctx.attr_position(Position::Center);
@@ -244,17 +244,28 @@ pub fn draw_handle_overwrite_external(ctx: &mut Context, state: &mut State) {
     }
     ctx.table_end();
     let closed = ctx.modal_end();
-    if cancel || closed {
-        state.wants_overwrite_external = false;
-    } else if overwrite {
-        state.wants_overwrite_external = false;
-        if let Some(doc) = state.documents.active_mut()
-            && let Err(err) = doc.save_overwriting()
-        {
-            error_log_add(ctx, state, err);
-        }
-        ctx.needs_rerender();
+    if !(overwrite || cancel || closed) {
+        return;
     }
+
+    let mut saved = false;
+    if overwrite && let Some(doc) = state.documents.active_mut() {
+        match doc.save_overwriting() {
+            Ok(()) => {
+                saved = true;
+                // This also resolved the conflict, if we haven't shown the warning for it yet.
+                state.external_change_warnings.retain(|path| doc.path.as_ref() != Some(path));
+            }
+            Err(err) => error_log_add(ctx, state, err),
+        }
+    }
+    if !saved {
+        // Same as when cancelling the file picker: Don't close the document (or exit).
+        state.wants_exit = false;
+        state.wants_close = false;
+    }
+    state.wants_overwrite_external = false;
+    ctx.needs_rerender();
 }
 
 /// Split at display columns, including wide glyphs and explicit line breaks.
@@ -297,9 +308,10 @@ pub fn draw_handle_external_change_warning(ctx: &mut Context, state: &mut State)
     ctx.modal_begin("external-warning", loc(LocId::WarningDialogTitle));
     ctx.attr_background_rgba(ctx.indexed(IndexedColor::Yellow));
     ctx.attr_foreground_rgba(ctx.indexed(IndexedColor::Black));
+    // NOTE: This refers to the last node, so it must come before adding any children.
+    let contains_focus = ctx.contains_focus();
     draw_wrapped_warning(ctx, "path", &path.to_string_lossy());
     draw_wrapped_warning(ctx, "description", loc(LocId::ExternalChangeDescription));
-    let contains_focus = ctx.contains_focus();
     ctx.table_begin("choices");
     ctx.inherit_focus();
     ctx.attr_position(Position::Center);

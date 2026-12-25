@@ -300,6 +300,9 @@ pub struct TextBuffer {
     word_wrap_enabled: bool,
     tab_size: CoordType,
     indent_with_tabs: bool,
+    /// The [`Self::indent_with_tabs`] and [`Self::tab_size`] detected by [`Self::read_file`].
+    /// If they differ, the user has changed them.
+    detected_indentation: (bool, CoordType),
     auto_indent: bool,
     trim_auto_whitespace: bool,
     auto_whitespace: Range<usize>,
@@ -355,6 +358,7 @@ impl TextBuffer {
             word_wrap_enabled: false,
             tab_size: 4,
             indent_with_tabs: false,
+            detected_indentation: (false, 4),
             auto_indent: false,
             trim_auto_whitespace: false,
             auto_whitespace: 0..0,
@@ -869,6 +873,7 @@ impl TextBuffer {
             self.insert_final_newline = final_newline;
             self.indent_with_tabs = indent_with_tabs;
             self.tab_size = tab_size;
+            self.detected_indentation = (indent_with_tabs, tab_size);
         }
 
         self.recalc_after_content_swap();
@@ -876,7 +881,7 @@ impl TextBuffer {
     }
 
     /// Reads a file without changing the existing buffer if reading fails.
-    /// Keeps the user's viewport settings and restores the cursor as far as the new text allows.
+    /// Keeps the user's viewport and indentation settings and restores the cursor as far as the new text allows.
     pub fn reload_file(
         &mut self,
         file: &mut File,
@@ -893,8 +898,12 @@ impl TextBuffer {
         self.encoding = replacement.encoding;
         self.newline_format = replacement.newline_format;
         self.insert_final_newline = replacement.insert_final_newline;
-        self.indent_with_tabs = replacement.indent_with_tabs;
-        self.tab_size = replacement.tab_size;
+        if (self.indent_with_tabs, self.tab_size) == self.detected_indentation {
+            (self.indent_with_tabs, self.tab_size) = replacement.detected_indentation;
+        }
+        self.detected_indentation = replacement.detected_indentation;
+        // These compare against the generation of the buffer, which we've just replaced.
+        self.auto_whitespace = 0..0;
         self.search = None;
         self.recalc_after_content_swap();
         self.cursor_move_to_logical(cursor);

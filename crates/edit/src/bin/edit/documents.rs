@@ -24,20 +24,30 @@ struct FileVersion {
     modified: Option<SystemTime>,
 }
 
-fn file_version(file: &File, path: &Path) -> io::Result<FileVersion> {
-    let metadata = file.metadata()?;
-    Ok(FileVersion {
-        id: sys::file_id(Some(file), path)?,
+/// Returns the version of the given file by handle or path.
+///
+/// Returns `None` for anything but regular files, as there's no point in watching those.
+/// In particular, opening a FIFO just to check it would block until there's a writer.
+fn file_version(file: Option<&File>, path: &Path) -> io::Result<Option<FileVersion>> {
+    let metadata = match file {
+        Some(file) => file.metadata()?,
+        None => fs::metadata(path)?,
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    Ok(Some(FileVersion {
+        id: sys::file_id(file, path)?,
         len: metadata.len(),
         modified: metadata.modified().ok(),
-    })
+    }))
 }
 
+/// Same as [`file_version`], but also returns `None` if the file doesn't exist.
 fn version_at_path(path: &Path) -> io::Result<Option<FileVersion>> {
-    match File::open(path) {
-        Ok(file) => file_version(&file, path).map(Some),
+    match file_version(None, path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
+        res => res,
     }
 }
 
@@ -55,13 +65,22 @@ pub struct Document {
     pub filename: String,
     pub file_id: Option<sys::FileId>,
     disk_version: Option<FileVersion>,
+    /// The encoding of the file on disk, as opposed to the one it'll be saved with.
+    disk_encoding: &'static str,
+    /// The encoding explicitly chosen by the user, if any. Reloading must not guess it anew.
+    encoding_override: Option<&'static str>,
     conflict_reported: bool,
     pending_version: Option<FileVersion>,
+    /// The number of consecutive checks that failed, e.g. because another process locked the file.
+    failed_checks: u32,
     pub new_file_counter: usize,
     pub language_override: Option<Option<&'static Language>>,
 }
 
 impl Document {
+    /// How often to retry failed checks before reporting the error.
+    const MAX_FAILED_CHECKS: u32 = 20;
+
     pub fn disk_differs(&self) -> io::Result<bool> {
         let Some(path) = self.path.as_deref() else { return Ok(false) };
         Ok(version_at_path(path)? != self.disk_version)
@@ -71,19 +90,15 @@ impl Document {
         let Some(path) = self.path.as_deref() else { return Ok(DiskChange::None) };
         let version = match version_at_path(path) {
             Ok(version) => version,
-            Err(_) if self.conflict_reported => return Ok(DiskChange::None),
-            Err(err) => {
-                self.conflict_reported = true;
-                return Err(err.into());
-            }
+            Err(err) => return self.check_failed(err.into()),
         };
         if version == self.disk_version {
-            self.conflict_reported = false;
-            self.pending_version = None;
+            self.reset_disk_checks();
             return Ok(DiskChange::None);
         }
         if self.view.buffer.borrow().is_dirty() {
             self.pending_version = None;
+            self.failed_checks = 0;
             if !self.conflict_reported {
                 self.conflict_reported = true;
                 return Ok(DiskChange::Conflict);
@@ -93,24 +108,38 @@ impl Document {
         // A missing file may be in the middle of an atomic replacement. Retry later.
         if version.is_none() {
             self.pending_version = None;
+            self.failed_checks = 0;
             return Ok(DiskChange::None);
         }
-        // Wait for the same version on two polls, so an in-place formatter's
+        // Wait for the same version on two checks, so an in-place formatter's
         // truncate/write sequence is less likely to be mistaken for a complete file.
-        if self.pending_version.as_ref() != version.as_ref() {
+        if self.pending_version != version {
             self.pending_version = version;
+            self.failed_checks = 0;
             return Ok(DiskChange::None);
         }
-        // If this fails, don't retry until the next notification.
-        self.pending_version = None;
         match self.reread(None) {
             Ok(()) => Ok(DiskChange::Reloaded),
-            Err(_) if self.conflict_reported => Ok(DiskChange::None),
-            Err(err) => {
-                self.conflict_reported = true;
-                Err(err)
-            }
+            Err(err) => self.check_failed(err),
         }
+    }
+
+    /// Failures are often transient, so only report them if they persist, and only once.
+    fn check_failed(&mut self, err: apperr::Error) -> apperr::Result<DiskChange> {
+        self.failed_checks = self.failed_checks.saturating_add(1);
+        if self.failed_checks == Self::MAX_FAILED_CHECKS { Err(err) } else { Ok(DiskChange::None) }
+    }
+
+    /// Whether [`Self::check_for_changes`] should be called again, without waiting for a notification.
+    fn needs_recheck(&self) -> bool {
+        self.failed_checks < Self::MAX_FAILED_CHECKS
+            && (self.failed_checks != 0 || self.pending_version.is_some())
+    }
+
+    fn reset_disk_checks(&mut self) {
+        self.conflict_reported = false;
+        self.pending_version = None;
+        self.failed_checks = 0;
     }
 
     pub fn save(&mut self, new_path: Option<PathBuf>) -> apperr::Result<()> {
@@ -128,11 +157,16 @@ impl Document {
         }
         let mut file = DocumentManager::open_for_writing(path)?;
         self.view.buffer.borrow_mut().write_file(&mut file)?;
-        let version = file_version(&file, path)?;
+        self.disk_version = file_version(Some(&file), path)?;
         self.file_id = Some(sys::file_id(Some(&file), path)?);
-        self.disk_version = Some(version);
-        self.conflict_reported = false;
-        self.pending_version = None;
+        self.reset_disk_checks();
+
+        // The user converted the file to another encoding.
+        let encoding = self.view.buffer.borrow().encoding();
+        if self.disk_encoding != encoding {
+            self.disk_encoding = encoding;
+            self.encoding_override = Some(encoding);
+        }
 
         if let Some(path) = new_path {
             self.set_path(path);
@@ -140,21 +174,25 @@ impl Document {
         Ok(())
     }
 
+    /// Reads the file from disk again. If no `encoding` is given, it uses the one the user
+    /// chose previously, and otherwise detects it.
     pub fn reread(&mut self, encoding: Option<&'static str>) -> apperr::Result<()> {
         let path = self.path.as_ref().unwrap().as_path();
         let mut file = DocumentManager::open_for_reading(path)?;
-        let version = file_version(&file, path)?;
+        let version = file_version(Some(&file), path)?;
+        let encoding = encoding.or(self.encoding_override);
         self.view.buffer.borrow_mut().reload_file(&mut file, encoding, || {
-            if version_at_path(path)?.as_ref() == Some(&version) {
+            if version_at_path(path)? == version {
                 Ok(())
             } else {
                 Err(io::Error::other("file changed while reading").into())
             }
         })?;
         self.file_id = Some(sys::file_id(Some(&file), path)?);
-        self.disk_version = Some(version);
-        self.conflict_reported = false;
-        self.pending_version = None;
+        self.disk_version = version;
+        self.disk_encoding = self.view.buffer.borrow().encoding();
+        self.encoding_override = encoding;
+        self.reset_disk_checks();
         Ok(())
     }
 
@@ -236,10 +274,10 @@ impl DocumentManager {
         self.list.iter().filter_map(|doc| doc.path.as_deref())
     }
 
-    /// Returns `true` if a changed file will be reloaded once it's stable,
+    /// Returns `true` if a changed file will be reloaded once it's stable and readable,
     /// which requires another call to [`Self::check_for_changes`].
     pub fn has_pending_reloads(&self) -> bool {
-        self.list.iter().any(|doc| doc.pending_version.is_some())
+        self.list.iter().any(|doc| doc.needs_recheck())
     }
 
     #[inline]
@@ -289,15 +327,20 @@ impl DocumentManager {
     }
 
     pub fn add_untitled(&mut self) -> apperr::Result<&mut Document> {
+        let view = Self::create_view()?;
+        let disk_encoding = view.buffer.borrow().encoding();
         let mut doc = Document {
-            view: Self::create_view()?,
+            view,
             path: None,
             dir: Default::default(),
             filename: Default::default(),
             file_id: None,
             disk_version: None,
+            disk_encoding,
+            encoding_override: None,
             conflict_reported: false,
             pending_version: None,
+            failed_checks: 0,
             new_file_counter: 0,
             language_override: None,
         };
@@ -328,7 +371,10 @@ impl DocumentManager {
             Err(err) => return Err(err.into()),
         };
 
-        let disk_version = file.as_ref().map(|file| file_version(file, &path)).transpose()?;
+        let disk_version = match &file {
+            Some(file) => file_version(Some(file), &path)?,
+            None => None,
+        };
         let file_id = file.as_ref().map(|file| sys::file_id(Some(file), &path)).transpose()?;
 
         // Check if the file is already open.
@@ -341,6 +387,7 @@ impl DocumentManager {
         if let Some(file) = &mut file {
             view.buffer.borrow_mut().read_file(file, None)?;
         }
+        let disk_encoding = view.buffer.borrow().encoding();
 
         let mut doc = Document {
             view,
@@ -349,8 +396,11 @@ impl DocumentManager {
             filename: Default::default(),
             file_id,
             disk_version,
+            disk_encoding,
+            encoding_override: None,
             conflict_reported: false,
             pending_version: None,
+            failed_checks: 0,
             new_file_counter: 0,
             language_override: None,
         };
@@ -675,6 +725,133 @@ mod tests {
         );
         assert_eq!(doc.view.buffer.borrow().read_forward(0), b"first line\nsecond line");
         assert_eq!(doc.view.buffer.borrow().cursor_logical_pos(), cursor);
+    }
+
+    /// Runs checks until a changed file got reloaded.
+    fn reload(doc: &mut Document) {
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Reloaded);
+    }
+
+    // Uses "UTF-8 BOM" as the explicitly chosen encoding, because it doesn't depend on ICU.
+    #[test]
+    fn reloading_keeps_chosen_encoding() {
+        let file = TestFile::new("one");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+
+        // Detected encodings aren't sticky...
+        fs::write(&file.0, "\u{feff}with BOM").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().encoding(), "UTF-8 BOM");
+        fs::write(&file.0, "without").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().encoding(), "UTF-8");
+
+        // ...and neither are unsaved conversions, ...
+        doc.view.buffer.borrow_mut().set_encoding("UTF-8 BOM");
+        doc.reread(None).unwrap();
+        assert_eq!(doc.view.buffer.borrow().encoding(), "UTF-8");
+
+        // ...but saved conversions are, ...
+        doc.view.buffer.borrow_mut().set_encoding("UTF-8 BOM");
+        doc.save(None).unwrap();
+        fs::write(&file.0, "external edit").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().encoding(), "UTF-8 BOM");
+
+        // ...as is reopening the file with a specific encoding.
+        doc.reread(Some("UTF-8")).unwrap();
+        fs::write(&file.0, "another external edit").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().encoding(), "UTF-8");
+    }
+
+    #[test]
+    fn reloading_keeps_chosen_indentation() {
+        let file = TestFile::new("a\n  b\n");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+        assert_eq!(doc.view.buffer.borrow().tab_size(), 2);
+
+        // Follow external reformatting...
+        fs::write(&file.0, "a\n    b\n").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().tab_size(), 4);
+
+        // ...unless the user chose something else.
+        doc.view.buffer.borrow_mut().set_tab_size(8);
+        doc.view.buffer.borrow_mut().set_indent_with_tabs(true);
+        fs::write(&file.0, "a\n  b\n  c\n").unwrap();
+        reload(doc);
+        assert_eq!(doc.view.buffer.borrow().tab_size(), 8);
+        assert!(doc.view.buffer.borrow().indent_with_tabs());
+    }
+
+    #[test]
+    fn persistent_failures_are_reported_once() {
+        let file = TestFile::new("text");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+        let fail = |doc: &mut Document| doc.check_failed(io::Error::other("locked").into());
+
+        for _ in 1..Document::MAX_FAILED_CHECKS {
+            assert_eq!(fail(doc).unwrap(), DiskChange::None);
+            assert!(doc.needs_recheck());
+        }
+        assert!(fail(doc).is_err());
+        assert!(!doc.needs_recheck());
+        assert_eq!(fail(doc).unwrap(), DiskChange::None);
+        assert!(!doc.needs_recheck());
+
+        // Failures must not hide a later conflict.
+        doc.view.buffer.borrow_mut().mark_as_dirty();
+        fs::write(&file.0, "external edit").unwrap();
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Conflict);
+        assert!(!doc.needs_recheck());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn retries_locked_files() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+
+        let file = TestFile::new("text");
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+        fs::write(&file.0, "external edit").unwrap();
+
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(&file.0).unwrap();
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
+        assert!(doc.needs_recheck());
+        drop(lock);
+        reload(doc);
+        assert!(!doc.needs_recheck());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn checking_a_fifo_does_not_block() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let file = TestFile::new("");
+        fs::remove_file(&file.0).unwrap();
+        let path = std::ffi::CString::new(file.0.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let writer = std::thread::spawn({
+            let path = file.0.clone();
+            move || fs::write(path, "piped").unwrap()
+        });
+        let mut manager = DocumentManager::default();
+        let doc = manager.add_file_path(&file.0).unwrap();
+        writer.join().unwrap();
+
+        // Without a writer, opening the FIFO again would block forever.
+        assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
+        assert!(!doc.needs_recheck());
+        assert!(!doc.disk_differs().unwrap());
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"piped");
     }
 
     #[test]
