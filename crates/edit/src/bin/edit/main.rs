@@ -12,7 +12,7 @@ mod settings;
 mod state;
 
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::{env, process};
 
 use draw_editor::*;
@@ -118,6 +118,9 @@ fn run() -> apperr::Result<()> {
     #[cfg(feature = "debug-latency")]
     let mut last_latency_width = 0;
 
+    let mut file_check = FileCheckDebounce::new();
+    let mut file_watcher = sys::FileWatcher::default();
+
     loop {
         #[cfg(feature = "debug-latency")]
         let time_beg;
@@ -125,12 +128,17 @@ fn run() -> apperr::Result<()> {
         let mut passes;
 
         // Process a batch of input.
+        let native_focus;
         {
             let scratch = scratch_arena(None);
-            let read_timeout = vt_parser.read_timeout().min(tui.read_timeout());
-            let Some((resize, input)) = sys::read_stdin(&scratch, read_timeout) else {
+            let file_timeout = file_check.timeout(Instant::now());
+            let read_timeout = vt_parser.read_timeout().min(tui.read_timeout()).min(file_timeout);
+            let watcher = file_check.wants_notifications().then_some(&mut file_watcher);
+            let Some((resize, input, focus)) = sys::read_stdin(&scratch, read_timeout, watcher)
+            else {
                 break;
             };
+            native_focus = focus;
 
             #[cfg(feature = "debug-latency")]
             {
@@ -161,6 +169,37 @@ fn run() -> apperr::Result<()> {
 
                 more
             } {}
+        }
+
+        if let Some(focused) = input_parser.take_focus_change().or(native_focus) {
+            file_check.set_focus(focused, Instant::now());
+        }
+        // This must come before the check below, or else we may miss changes in between.
+        if file_watcher.take_changed()
+            | (file_check.focused && file_watcher.sync(state.documents.paths()))
+        {
+            file_check.notify(Instant::now());
+        }
+        if file_check.is_due(Instant::now()) {
+            let mut changed = false;
+            for (path, result) in state.documents.check_for_changes() {
+                match result {
+                    Ok(documents::DiskChange::Reloaded) => changed = true,
+                    Ok(documents::DiskChange::Conflict) => {
+                        state.external_change_warnings.push_back(path);
+                        changed = true;
+                    }
+                    Err(err) => {
+                        state.add_error(err);
+                        changed = true;
+                    }
+                    Ok(documents::DiskChange::None) => {}
+                }
+            }
+            file_check.checked(Instant::now(), state.documents.has_pending_reloads());
+            if changed {
+                draw(&mut tui, None, &mut state);
+            }
         }
 
         // Continue rendering until the layout has settled.
@@ -236,6 +275,70 @@ fn run() -> apperr::Result<()> {
     }
 
     Ok(())
+}
+
+/// Debounces checks for external file changes.
+///
+/// This is not a polling timer: Without a trigger, no check is scheduled and we never wake up.
+/// Checks are triggered by [`sys::FileWatcher`], and by activating the terminal.
+///
+/// Notifications tell us that something has changed, but not that the writer is done.
+/// They need to be debounced, because:
+/// * Many programs truncate a file before writing it. If we reloaded it right away, we'd show
+///   an empty or partial file and lose the cursor position. So, we wait until two checks in a row
+///   yield the same file version. The second one needs a delay, as there may be no further
+///   notification once the file is complete.
+/// * Saving a file usually results in multiple notifications. On Windows, we also get them for
+///   unrelated files in the same directory. This coalesces them into a single check.
+///
+/// Everything is paused while the terminal is unfocused.
+/// Terminals without focus reporting are always considered focused.
+struct FileCheckDebounce {
+    focused: bool,
+    next_check: Option<Instant>,
+}
+
+impl FileCheckDebounce {
+    /// Delay between a notification and the check, and between the two checks for stability.
+    const SETTLE: Duration = Duration::from_millis(100);
+
+    fn new() -> Self {
+        Self { focused: true, next_check: None }
+    }
+
+    fn set_focus(&mut self, focused: bool, now: Instant) {
+        self.focused = focused;
+        if focused {
+            // Even if focus was lost and regained in a single input batch, check now.
+            self.next_check = Some(now);
+        }
+    }
+
+    /// Whether to listen for notifications. If a check is imminent anyway, there's no need to.
+    /// This limits how often we wake up if there's a lot of activity in a directory.
+    fn wants_notifications(&self) -> bool {
+        self.focused && self.next_check.is_none()
+    }
+
+    fn notify(&mut self, now: Instant) {
+        // Don't postpone checks, or else a constant stream of notifications would prevent them.
+        self.next_check.get_or_insert(now + Self::SETTLE);
+    }
+
+    fn timeout(&self, now: Instant) -> Duration {
+        match self.next_check {
+            Some(next) if self.focused => next.saturating_duration_since(now),
+            _ => Duration::MAX,
+        }
+    }
+
+    fn is_due(&self, now: Instant) -> bool {
+        self.focused && self.next_check.is_some_and(|next| now >= next)
+    }
+
+    fn checked(&mut self, now: Instant, pending: bool) {
+        self.next_check = pending.then(|| now + Self::SETTLE);
+    }
 }
 
 // Returns true if the application should exit early.
@@ -345,8 +448,13 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     draw_editor(ctx, state);
     draw_statusbar(ctx, state);
 
-    // While the document is being saved via the file picker, hide the unsaved changes dialog.
-    if state.wants_close && state.wants_file_picker == StateFilePicker::None {
+    // While the document is being saved via the file picker, or while asking
+    // about external changes, hide the unsaved changes dialog.
+    if state.wants_close
+        && state.wants_file_picker == StateFilePicker::None
+        && !state.wants_overwrite_external
+        && state.external_change_warnings.is_empty()
+    {
         draw_handle_wants_close(ctx, state);
     }
     if state.wants_exit {
@@ -360,6 +468,11 @@ fn draw(tui: &mut Tui, input: Option<input::Input>, state: &mut State) {
     }
     if state.wants_save {
         draw_handle_save(ctx, state);
+    }
+    if state.wants_overwrite_external {
+        draw_handle_overwrite_external(ctx, state);
+    } else if !state.external_change_warnings.is_empty() {
+        draw_handle_external_change_warning(ctx, state);
     }
     if state.wants_language_picker {
         draw_dialog_language_change(ctx, state);
@@ -585,7 +698,7 @@ impl Drop for RestoreModes {
         // Same as in the beginning but in the reverse order.
         // It also includes DECSCUSR 0 to reset the cursor style and DECTCEM to show the cursor.
         // We specifically don't reset mode 1036, because most applications expect it to be set nowadays.
-        sys::write_stdout("\x1b[0 q\x1b[?25h\x1b]0;\x07\x1b[?1002;1006;2004l\x1b[?1049l");
+        sys::write_stdout("\x1b[0 q\x1b[?25h\x1b]0;\x07\x1b[?1002;1004;1006;2004l\x1b[?1049l");
     }
 }
 
@@ -595,10 +708,11 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         //   I put the ASB switch in the beginning, just in case the terminal performs
         //   some additional state tracking beyond the modes we enable/disable.
         // 1002: Cell Motion Mouse Tracking
+        // 1004: Focus In/Out Events (CSI I / CSI O)
         // 1006: SGR Mouse Mode
         // 2004: Bracketed Paste Mode
         // 1036: Xterm: "meta sends escape" (Alt keypresses should be encoded with ESC + char)
-        "\x1b[?1049h\x1b[?1002;1006;2004h\x1b[?1036h",
+        "\x1b[?1049h\x1b[?1002;1004;1006;2004h\x1b[?1036h",
         // OSC 4 color table requests for indices 0 through 15 (base colors).
         "\x1b]4;0;?;1;?;2;?;3;?;4;?;5;?;6;?;7;?\x07",
         "\x1b]4;8;?;9;?;10;?;11;?;12;?;13;?;14;?;15;?\x07",
@@ -628,7 +742,8 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
         // We explicitly set a high read timeout, because we're not
         // waiting for user keyboard input. If we encounter a lone ESC,
         // it's unlikely to be from a ESC keypress, but rather from a VT sequence.
-        let Some((resize, input)) = sys::read_stdin(&scratch, Duration::from_secs(3)) else {
+        let Some((resize, input, _)) = sys::read_stdin(&scratch, Duration::from_secs(3), None)
+        else {
             break;
         };
 
@@ -713,4 +828,50 @@ fn setup_terminal(tui: &mut Tui, state: &mut State, vt_parser: &mut vt::Parser) 
     }
 
     RestoreModes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SETTLE: Duration = FileCheckDebounce::SETTLE;
+
+    #[test]
+    fn checks_only_when_focused_and_rechecks_immediately_on_activation() {
+        let now = Instant::now();
+        let mut debounce = FileCheckDebounce::new();
+
+        debounce.notify(now);
+        debounce.set_focus(false, now);
+        assert_eq!(debounce.timeout(now + SETTLE), Duration::MAX);
+        assert!(!debounce.is_due(now + SETTLE));
+        assert!(!debounce.wants_notifications());
+
+        let activated = now + SETTLE * 10;
+        debounce.set_focus(true, activated);
+        assert_eq!(debounce.timeout(activated), Duration::ZERO);
+        assert!(debounce.is_due(activated));
+    }
+
+    #[test]
+    fn checks_only_when_notified() {
+        let now = Instant::now();
+        let mut debounce = FileCheckDebounce::new();
+        // No polling.
+        assert_eq!(debounce.timeout(now), Duration::MAX);
+        assert!(debounce.wants_notifications());
+
+        debounce.notify(now);
+        assert_eq!(debounce.timeout(now), SETTLE);
+        assert!(!debounce.wants_notifications());
+        debounce.notify(now + SETTLE / 2);
+        assert!(debounce.is_due(now + SETTLE));
+
+        // Once more, to see if the file is stable, and then never again.
+        debounce.checked(now, true);
+        assert_eq!(debounce.timeout(now), SETTLE);
+        debounce.checked(now, false);
+        assert_eq!(debounce.timeout(now), Duration::MAX);
+        assert!(debounce.wants_notifications());
+    }
 }

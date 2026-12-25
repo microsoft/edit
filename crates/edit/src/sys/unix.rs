@@ -18,9 +18,11 @@ use std::path::Path;
 use std::ptr::{self, NonNull, null_mut};
 use std::{io, time};
 
+pub(super) use self::watches::Watches;
 use crate::arena::{Arena, scratch_arena};
 use crate::collections::{BString, BVec};
 use crate::helpers::*;
+use crate::sys::FileWatcher;
 
 /// Reserves a virtual memory region of the given size.
 /// To commit the memory, use `virtual_commit`.
@@ -277,12 +279,14 @@ fn get_window_size() -> io::Result<Size> {
 /// Reads from stdin.
 ///
 /// Returns `None` if there was an error reading from stdin.
-/// Returns `Some((_, ""))` if the given timeout was reached.
-/// Otherwise, it returns a pending resize and the read string.
-pub fn read_stdin(
-    arena: &Arena,
+/// Returns `Some((_, "", None))` if the given timeout was reached, or if the `watcher`
+/// (if any) noticed a change. Use [`FileWatcher::take_changed`] to tell them apart.
+/// Otherwise, it returns a pending resize, read string, and optional focus event.
+pub fn read_stdin<'a>(
+    arena: &'a Arena,
     mut timeout: time::Duration,
-) -> Option<(Option<Size>, BString<'_>)> {
+    mut watcher: Option<&mut FileWatcher>,
+) -> Option<(Option<Size>, BString<'a>, Option<bool>)> {
     unsafe {
         let deadline = (timeout != time::Duration::MAX)
             .then_some(timeout)
@@ -292,7 +296,13 @@ pub fn read_stdin(
         let mut fds = [
             libc::pollfd { fd: STATE.sigwinch.reader, events: libc::POLLIN, revents: 0 },
             libc::pollfd { fd: STATE.stdin, events: libc::POLLIN, revents: 0 },
+            libc::pollfd {
+                fd: watcher.as_ref().map_or(-1, |w| w.poll_fd()),
+                events: libc::POLLIN,
+                revents: 0,
+            },
         ];
+        let mut files_changed = false;
 
         // We don't know if the input is valid UTF8, so we first use a Vec and then
         // later turn it into UTF8 using `from_utf8_lossy_owned`.
@@ -307,7 +317,7 @@ pub fn read_stdin(
         }
 
         loop {
-            // Wait for stdin or SIGWINCH.
+            // Wait for stdin, SIGWINCH, or file changes.
             cfg_select! {
                 any(
                     target_os = "linux",     // tier 1
@@ -326,12 +336,16 @@ pub fn read_stdin(
                         tv_sec,
                         tv_nsec: timeout.subsec_nanos() as libc::c_long,
                     });
-                    let ret =
-                        libc::ppoll(fds.as_mut_ptr(), 2, opt_ptr(t.as_ref()), std::ptr::null());
+                    let ret = libc::ppoll(
+                        fds.as_mut_ptr(),
+                        fds.len() as libc::nfds_t,
+                        opt_ptr(t.as_ref()),
+                        std::ptr::null(),
+                    );
                 }
                 _ => {
                     let t = timeout.as_millis().try_into().unwrap_or(-1);
-                    let ret = libc::poll(fds.as_mut_ptr(), 2, t);
+                    let ret = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, t);
                 }
             }
 
@@ -382,6 +396,15 @@ pub fn read_stdin(
                         }
                     }
                 }
+
+                if fds[2].revents != 0 {
+                    if let Some(watcher) = &mut watcher {
+                        files_changed = watcher.on_ready();
+                    }
+                    if fds[2].revents & !libc::POLLIN != 0 {
+                        fds[2].fd = -1; // Broken? Don't let it spin.
+                    }
+                }
             } else {
                 // poll() can fail with EAGAIN if the kernel was OOM and we can retry.
                 // Linux returns ENOMEM, but I'm not sure if one is expected to retry that.
@@ -391,7 +414,7 @@ pub fn read_stdin(
             }
 
             // We got something? Great!
-            if resized || !buf.is_empty() {
+            if resized || files_changed || !buf.is_empty() {
                 break;
             }
 
@@ -400,7 +423,7 @@ pub fn read_stdin(
             // after the TTY got closed. Technically we don't need to do that, reading that input
             // should not be meaningful. But this is technically the right way to do it.
             if ret > 0 {
-                for fd in &fds {
+                for fd in &fds[..2] {
                     if fd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
                         return None; // Unexpected error
                     }
@@ -450,7 +473,7 @@ pub fn read_stdin(
 
         let resize = if resized { get_window_size().ok() } else { None };
 
-        Some((resize, BString::from_utf8_lossy(arena, buf)))
+        Some((resize, BString::from_utf8_lossy(arena, buf), None))
     }
 }
 
@@ -508,6 +531,245 @@ pub fn file_id(file: Option<&File>, path: &Path) -> io::Result<FileId> {
         None => std::fs::metadata(path)?,
     };
     Ok(FileId { dev: metadata.dev(), ino: metadata.ino() })
+}
+
+/// Watches the parent directories, because watches on files don't survive atomic replacements.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod watches {
+    use std::ffi::{CString, OsString, c_int};
+    use std::mem::size_of;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::PathBuf;
+
+    use crate::sys::watcher::parent_dir;
+
+    pub struct Watches {
+        fd: OwnedFd,
+        names: Vec<OsString>,
+        pub stale: bool,
+        pub incomplete: bool,
+    }
+
+    impl Watches {
+        pub fn new(targets: &[PathBuf]) -> Option<Self> {
+            // SAFETY: On success, we're the sole owner of the returned file descriptor.
+            let fd = unsafe {
+                let fd = libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK);
+                if fd < 0 {
+                    return None;
+                }
+                OwnedFd::from_raw_fd(fd)
+            };
+            let names = targets.iter().filter_map(|p| p.file_name()).map(Into::into).collect();
+            let mut this = Self { fd, names, stale: false, incomplete: false };
+
+            for target in targets {
+                // Adding the same directory multiple times is a no-op.
+                let dir = parent_dir(target).as_os_str().as_bytes();
+                let ok = CString::new(dir).is_ok_and(|dir| {
+                    const MASK: u32 = libc::IN_MODIFY
+                        | libc::IN_CLOSE_WRITE
+                        | libc::IN_CREATE
+                        | libc::IN_DELETE
+                        | libc::IN_MOVED_FROM
+                        | libc::IN_MOVED_TO
+                        | libc::IN_DELETE_SELF
+                        | libc::IN_MOVE_SELF
+                        | libc::IN_ONLYDIR;
+                    // SAFETY: `dir` is null-terminated.
+                    unsafe { libc::inotify_add_watch(this.fd.as_raw_fd(), dir.as_ptr(), MASK) >= 0 }
+                });
+                this.incomplete |= !ok;
+            }
+
+            Some(this)
+        }
+
+        pub fn poll_fd(&self) -> c_int {
+            self.fd.as_raw_fd()
+        }
+
+        pub fn drain(&mut self) -> bool {
+            const HEADER: usize = size_of::<libc::inotify_event>();
+            const LOST: u32 = libc::IN_DELETE_SELF
+                | libc::IN_MOVE_SELF
+                | libc::IN_IGNORED
+                | libc::IN_UNMOUNT
+                | libc::IN_Q_OVERFLOW;
+
+            let mut changed = false;
+            let mut buf = [0u8; 4096];
+
+            loop {
+                // SAFETY: `buf` is valid for writes of its length.
+                let len =
+                    unsafe { libc::read(self.fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+                if len <= 0 {
+                    // Usually EAGAIN. Anything else gets reported by the next poll().
+                    return changed;
+                }
+
+                let mut events = &buf[..len as usize];
+                while events.len() >= HEADER {
+                    // SAFETY: There are enough bytes and any bit pattern is valid.
+                    let event: libc::inotify_event =
+                        unsafe { events.as_ptr().cast::<libc::inotify_event>().read_unaligned() };
+                    let end = (HEADER + event.len as usize).min(events.len());
+                    let name = &events[HEADER..end];
+                    // The name is padded with null bytes.
+                    let name = name.split(|&b| b == 0).next().unwrap_or_default();
+
+                    if event.mask & LOST != 0 {
+                        self.stale = true;
+                        changed = true;
+                    } else {
+                        changed |= self.names.iter().any(|n| n.as_bytes() == name);
+                    }
+
+                    events = &events[end..];
+                }
+            }
+        }
+    }
+}
+
+/// kqueue reports in-place writes only for watched files, and replacements
+/// only for watched directories, so we need to watch both.
+#[cfg(any(
+    target_vendor = "apple",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+))]
+mod watches {
+    use std::ffi::{CString, c_int};
+    use std::mem;
+    use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::path::{Path, PathBuf};
+    use std::ptr::{null, null_mut};
+
+    use crate::sys::watcher::parent_dir;
+
+    pub struct Watches {
+        fd: OwnedFd,
+        files: Vec<OwnedFd>,
+        pub stale: bool,
+        pub incomplete: bool,
+    }
+
+    impl Watches {
+        pub fn new(targets: &[PathBuf]) -> Option<Self> {
+            // SAFETY: On success, we're the sole owner of the returned file descriptor.
+            let fd = unsafe {
+                let fd = libc::kqueue();
+                if fd < 0 {
+                    return None;
+                }
+                libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+                OwnedFd::from_raw_fd(fd)
+            };
+            let mut this = Self { fd, files: Vec::new(), stale: false, incomplete: false };
+
+            let mut dirs: Vec<&Path> = targets.iter().map(|p| parent_dir(p)).collect();
+            dirs.sort_unstable();
+            dirs.dedup();
+            for dir in dirs {
+                this.incomplete |= !this.add(dir);
+            }
+            for target in targets {
+                // If the file doesn't exist, its directory will tell us once it does.
+                this.incomplete |= !this.add(target) && target.exists();
+            }
+
+            Some(this)
+        }
+
+        fn add(&mut self, path: &Path) -> bool {
+            #[cfg(target_vendor = "apple")]
+            const FLAGS: c_int = libc::O_EVTONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+            #[cfg(not(target_vendor = "apple"))]
+            const FLAGS: c_int = libc::O_RDONLY | libc::O_CLOEXEC | libc::O_NONBLOCK;
+
+            let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+                return false;
+            };
+
+            // SAFETY: `path` is null-terminated, we own `fd`, and an all-zero kevent is valid.
+            unsafe {
+                let fd = libc::open(path.as_ptr(), FLAGS);
+                if fd < 0 {
+                    return false;
+                }
+                let fd = OwnedFd::from_raw_fd(fd);
+
+                // The field types differ between platforms.
+                let mut event: libc::kevent = mem::zeroed();
+                event.ident = fd.as_raw_fd() as _;
+                event.filter = libc::EVFILT_VNODE as _;
+                event.flags = (libc::EV_ADD | libc::EV_CLEAR) as _;
+                event.fflags =
+                    (libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_DELETE | libc::NOTE_RENAME)
+                        as _;
+                if libc::kevent(self.fd.as_raw_fd(), &event, 1, null_mut(), 0, null()) < 0 {
+                    return false;
+                }
+
+                self.files.push(fd);
+                true
+            }
+        }
+
+        pub fn poll_fd(&self) -> c_int {
+            self.fd.as_raw_fd()
+        }
+
+        pub fn drain(&mut self) -> bool {
+            // A file may have been replaced, in which case we're watching the old one.
+            // Recreating the watches is cheap and also discards all pending events.
+            self.stale = true;
+            true
+        }
+    }
+}
+
+/// Fallback for platforms without support for notifications.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))
+))]
+mod watches {
+    use std::ffi::c_int;
+    use std::path::PathBuf;
+
+    pub struct Watches {
+        pub stale: bool,
+        pub incomplete: bool,
+    }
+
+    impl Watches {
+        pub fn new(_: &[PathBuf]) -> Option<Self> {
+            None
+        }
+
+        pub fn poll_fd(&self) -> c_int {
+            -1
+        }
+
+        pub fn drain(&mut self) -> bool {
+            false
+        }
+    }
 }
 
 unsafe fn load_library(name: *const c_char) -> io::Result<NonNull<c_void>> {

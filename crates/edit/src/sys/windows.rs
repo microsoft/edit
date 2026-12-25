@@ -4,6 +4,7 @@
 use std::ffi::{OsString, c_char, c_void};
 use std::fs::{self, File};
 use std::mem::MaybeUninit;
+use std::os::windows::ffi::OsStrExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle};
 use std::path::{Path, PathBuf};
 use std::ptr::{self, NonNull, null, null_mut};
@@ -20,6 +21,8 @@ use windows_sys::core::*;
 use crate::arena::{Arena, scratch_arena};
 use crate::collections::{BString, BVec};
 use crate::helpers::*;
+use crate::sys::FileWatcher;
+use crate::sys::watcher::parent_dir;
 
 /// Reserves a virtual memory region of the given size.
 /// To commit the memory, use [`virtual_commit`].
@@ -128,6 +131,7 @@ struct State {
     stdout_mode_old: u32,
     leading_surrogate: u16,
     wants_exit: bool,
+    exit_event: Foundation::HANDLE,
 }
 
 static mut STATE: State = State {
@@ -140,12 +144,15 @@ static mut STATE: State = State {
     stdout_mode_old: INVALID_CONSOLE_MODE,
     leading_surrogate: 0,
     wants_exit: false,
+    exit_event: null_mut(),
 };
 
 extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
     unsafe {
         STATE.wants_exit = true;
+        // Wakes up `read_stdin`, depending on whether it's currently reading or waiting.
         IO::CancelIoEx(STATE.stdin, null());
+        Threading::SetEvent(STATE.exit_event);
     }
     1
 }
@@ -245,6 +252,8 @@ pub fn switch_modes() -> io::Result<Size> {
                 | Console::DISABLE_NEWLINE_AUTO_RETURN,
         ))?;
 
+        STATE.exit_event =
+            check_ptr_return(Threading::CreateEventW(null(), 1, 0, null()))?.as_ptr();
         check_bool_return(Console::SetConsoleCtrlHandler(Some(console_ctrl_handler), 1))?;
 
         STATE.stdin_cp_old = Console::GetConsoleCP();
@@ -305,16 +314,30 @@ fn get_window_size() -> io::Result<Size> {
 /// # Returns
 ///
 /// * `None` if there was an error reading from stdin.
-/// * `Some((_, ""))` if the given timeout was reached.
-/// * Otherwise, it returns a pending resize and the read string.
-pub fn read_stdin(
-    arena: &Arena,
+/// * `Some((_, "", None))` if the given timeout was reached, or if the `watcher` (if any)
+///   noticed a change. Use [`FileWatcher::take_changed`] to tell them apart.
+/// * Otherwise, it returns a pending resize, read string, and optional focus event.
+pub fn read_stdin<'a>(
+    arena: &'a Arena,
     mut timeout: time::Duration,
-) -> Option<(Option<Size>, BString<'_>)> {
+    watcher: Option<&mut FileWatcher>,
+) -> Option<(Option<Size>, BString<'a>, Option<bool>)> {
     let scratch = scratch_arena(Some(arena));
     let mut resize_event = None;
+    let mut focus_event = None;
 
-    let read_poll = timeout != time::Duration::MAX; // there is a timeout -> don't block in read()
+    // If there's a timeout or something else to wait for, we can't block in read().
+    let watch_handles = watcher.as_ref().map_or(&[][..], |w| w.handles());
+    let read_poll = timeout != time::Duration::MAX || !watch_handles.is_empty();
+    // NOTE: If multiple handles are signaled, the first one wins.
+    let mut handles = [null_mut(); 64]; // = MAXIMUM_WAIT_OBJECTS
+    let handles = {
+        let len = 2 + watch_handles.len();
+        handles[0] = unsafe { STATE.stdin };
+        handles[1] = unsafe { STATE.exit_event };
+        handles[2..len].copy_from_slice(watch_handles);
+        &handles[..len]
+    };
     let input_buf = scratch.alloc_uninit_slice(4 * KIBI);
     let mut input_buf_cap = input_buf.len();
     let utf16_buf = scratch.alloc_uninit_slice(4 * KIBI);
@@ -330,20 +353,41 @@ pub fn read_stdin(
 
     // Read until there's either a timeout or we have something to process.
     loop {
-        if timeout != time::Duration::MAX {
+        if read_poll {
             let beg = time::Instant::now();
 
-            match unsafe { Threading::WaitForSingleObject(STATE.stdin, timeout.as_millis() as u32) }
-            {
+            let timeout_ms = if timeout == time::Duration::MAX {
+                Threading::INFINITE
+            } else {
+                timeout.as_millis().min(Threading::INFINITE as u128 - 1) as u32
+            };
+
+            match unsafe {
+                Threading::WaitForMultipleObjects(
+                    handles.len() as u32,
+                    handles.as_ptr(),
+                    0,
+                    timeout_ms,
+                )
+            } {
                 // Ready to read? Continue with reading below.
                 Foundation::WAIT_OBJECT_0 => {}
                 // Timeout? Skip reading entirely.
                 Foundation::WAIT_TIMEOUT => break,
-                // Error? Tell the caller stdin is broken.
+                // A watched directory changed? Same.
+                index if (2..handles.len() as u32).contains(&index) => {
+                    if let Some(watcher) = watcher {
+                        watcher.on_signaled(index as usize - 2);
+                    }
+                    break;
+                }
+                // Error or `exit_event`? Tell the caller stdin is broken.
                 _ => return None,
             }
 
-            timeout = timeout.saturating_sub(beg.elapsed());
+            if timeout != time::Duration::MAX {
+                timeout = timeout.saturating_sub(beg.elapsed());
+            }
         }
 
         // Read from stdin.
@@ -377,6 +421,9 @@ pub fn read_stdin(
                         utf16_buf_len += 1;
                     }
                 }
+                Console::FOCUS_EVENT => {
+                    focus_event = Some(unsafe { inp.Event.FocusEvent.bSetFocus != 0 });
+                }
                 Console::WINDOW_BUFFER_SIZE_EVENT => {
                     let event = unsafe { &inp.Event.WindowBufferSizeEvent };
                     let w = event.dwSize.X as CoordType;
@@ -391,7 +438,7 @@ pub fn read_stdin(
             }
         }
 
-        if resize_event.is_some() || utf16_buf_len != 0 {
+        if resize_event.is_some() || focus_event.is_some() || utf16_buf_len != 0 {
             break;
         }
     }
@@ -435,7 +482,7 @@ pub fn read_stdin(
         }
     }
 
-    Some((resize_event, text))
+    Some((resize_event, text, focus_event))
 }
 
 /// Writes a string to stdout.
@@ -518,6 +565,69 @@ fn file_id_from_handle(file: &File) -> io::Result<FileId> {
             mem::size_of::<FileSystem::FILE_ID_INFO>() as u32,
         ))?;
         Ok(FileId::Id(info.assume_init()))
+    }
+}
+
+/// `WaitForMultipleObjects` supports 64 handles, and `read_stdin` needs 2 of them.
+const MAX_WATCHES: usize = 62;
+
+/// Directory change notifications. They don't tell us which file has changed,
+/// but unlike `ReadDirectoryChangesW` there's no buffer that has to outlive pending IO.
+pub(super) struct Watches {
+    handles: Vec<Foundation::HANDLE>,
+    pub stale: bool,
+    pub incomplete: bool,
+}
+
+impl Watches {
+    pub fn new(targets: &[PathBuf]) -> Option<Self> {
+        let mut dirs: Vec<&Path> = targets.iter().map(|p| parent_dir(p)).collect();
+        dirs.sort_unstable();
+        dirs.dedup();
+
+        let mut this =
+            Self { handles: Vec::new(), stale: false, incomplete: dirs.len() > MAX_WATCHES };
+
+        for dir in dirs.into_iter().take(MAX_WATCHES) {
+            let dir: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+            // SAFETY: `dir` is null-terminated.
+            let handle = unsafe {
+                FileSystem::FindFirstChangeNotificationW(
+                    dir.as_ptr(),
+                    0,
+                    FileSystem::FILE_NOTIFY_CHANGE_FILE_NAME
+                        | FileSystem::FILE_NOTIFY_CHANGE_SIZE
+                        | FileSystem::FILE_NOTIFY_CHANGE_LAST_WRITE,
+                )
+            };
+            if handle == Foundation::INVALID_HANDLE_VALUE || handle.is_null() {
+                this.incomplete = true;
+            } else {
+                this.handles.push(handle);
+            }
+        }
+
+        Some(this)
+    }
+
+    pub fn handles(&self) -> &[Foundation::HANDLE] {
+        &self.handles
+    }
+
+    pub fn rearm(&mut self, index: usize) {
+        // SAFETY: We own the handle. This fails if the directory was deleted, for instance.
+        if unsafe { FileSystem::FindNextChangeNotification(self.handles[index]) } == 0 {
+            self.stale = true;
+        }
+    }
+}
+
+impl Drop for Watches {
+    fn drop(&mut self) {
+        for &handle in &self.handles {
+            // SAFETY: We own the handle and it isn't used past this point.
+            unsafe { FileSystem::FindCloseChangeNotification(handle) };
+        }
     }
 }
 
