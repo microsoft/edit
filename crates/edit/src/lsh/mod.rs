@@ -29,3 +29,29 @@ where
 
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_dockerfile_associations() {
+        // Documents are matched by their full path.
+        let id = |p: &str| process_file_associations(FILE_ASSOCIATIONS, Path::new(p)).map(|l| l.id);
+
+        for path in [
+            "/src/Dockerfile",
+            "/src/dockerfile",
+            "/src/Dockerfile.dev",
+            "/src/web.dockerfile",
+            "/src/Containerfile",
+            "/src/Containerfile.prod",
+            "/src/web.Containerfile",
+        ] {
+            assert_eq!(id(path), Some("dockerfile"), "{path}");
+        }
+
+        assert_eq!(id("/src/NotADockerfile"), None);
+        assert_eq!(id("/src/Dockerfiles/README.md"), Some("markdown"));
+    }
+}
