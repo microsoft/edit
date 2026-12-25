@@ -91,7 +91,9 @@ impl Parser {
             //
             // However, there seems to be issues with OpenSSH on Windows.
             // See: https://github.com/PowerShell/Win32-OpenSSH/issues/2275
-            State::Esc => time::Duration::from_millis(100),
+            State::Esc | State::Osc | State::Dcs | State::OscEsc | State::DcsEsc => {
+                time::Duration::from_millis(100)
+            }
             _ => time::Duration::MAX,
         }
     }
@@ -154,9 +156,15 @@ impl<'input> Stream<'_, 'input> {
         // returned `Some(..)` timeout, and if the caller did everything correctly
         // and there was indeed a timeout, we should be called with an empty
         // input. In that case we'll return the escape as its own token.
-        if input.is_empty() && matches!(self.parser.state, State::Esc) {
+        if input.is_empty() {
+            let key = match self.parser.state {
+                State::Esc => '\0',
+                State::Osc | State::OscEsc => ']',
+                State::Dcs | State::DcsEsc => 'P',
+                _ => return None,
+            };
             self.parser.state = State::Ground;
-            return Some(Token::Esc('\0'));
+            return Some(Token::Esc(key));
         }
 
         while self.off < bytes.len() {
