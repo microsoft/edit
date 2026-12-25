@@ -1876,6 +1876,9 @@ impl TextBuffer {
             Some(TextBufferSelection { beg, end }) => minmax(beg, end),
         };
 
+        let scratch = scratch_arena(None);
+        let selection_rects = scratch.alloc_slice(height as usize, Rect::default());
+
         for y in 0..height {
             let scratch = scratch_arena(None);
             let mut line = BVec::empty();
@@ -1991,6 +1994,7 @@ impl TextBuffer {
                 let fg = fb.contrasted(bg);
                 fb.blend_bg(rect, bg);
                 fb.blend_fg(rect, fg);
+                selection_rects[y as usize] = rect;
             }
 
             // Nothing to do if the entire line is empty.
@@ -2091,7 +2095,13 @@ impl TextBuffer {
 
         let logical_y_beg = self.cursor_for_rendering.unwrap().logical_pos.y;
         let logical_y_end = cursor.logical_pos.y + 1;
-        self.render_apply_highlights(origin, destination, logical_y_beg..logical_y_end, fb);
+        self.render_apply_highlights(
+            origin,
+            destination,
+            logical_y_beg..logical_y_end,
+            selection_rects,
+            fb,
+        );
 
         // Colorize the margin that we wrote above.
         if self.margin_width > 0 {
@@ -2163,6 +2173,7 @@ impl TextBuffer {
         origin: Point,
         destination: Rect,
         logical_y_range: Range<CoordType>,
+        selection_rects: &[Rect],
         fb: &mut Framebuffer,
     ) {
         let Some(language) = self.language else {
@@ -2298,7 +2309,10 @@ impl TextBuffer {
                     }
 
                     if let Some(color) = color {
-                        fb.blend_fg(rect, fb.indexed(color));
+                        let color = fb.indexed(color);
+                        let selection = selection_rects[(visual_y - visible_top) as usize];
+                        fb.blend_fg(Rect { right: rect.right.min(selection.left), ..rect }, color);
+                        fb.blend_fg(Rect { left: rect.left.max(selection.right), ..rect }, color);
                     }
                     if let Some(attr) = attr {
                         fb.replace_attr(rect, Attributes::All, attr);
