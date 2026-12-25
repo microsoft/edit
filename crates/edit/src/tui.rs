@@ -154,7 +154,9 @@ use crate::cell::*;
 use crate::clipboard::Clipboard;
 use crate::collections::{BString, BVec};
 use crate::document::WriteableDocument;
-use crate::framebuffer::{Attributes, Framebuffer, INDEXED_COLORS_COUNT, IndexedColor};
+use crate::framebuffer::{
+    Attributes, CursorStyle, Framebuffer, INDEXED_COLORS_COUNT, IndexedColor,
+};
 use crate::hash::*;
 use crate::helpers::*;
 use crate::input::{InputKeyMod, kbmod, vk};
@@ -479,6 +481,10 @@ impl Tui {
     /// Set up translations for Ctrl/Alt/Shift modifiers.
     pub fn setup_modifier_translations(&mut self, translations: ModifierTranslations) {
         self.modifier_translations = translations;
+    }
+
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.framebuffer.set_cursor_style(style);
     }
 
     /// Set the default background color for floaters (dropdowns, etc.).

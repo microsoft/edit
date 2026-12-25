@@ -86,6 +86,13 @@ pub const DEFAULT_THEME: [StraightRgba; INDEXED_COLORS_COUNT] = [
     StraightRgba::from_rgba(0xbebebeff), // Foreground
 ];
 
+#[derive(Clone, Copy)]
+pub enum CursorStyle {
+    Block = 1,
+    Underline = 3,
+    Line = 5,
+}
+
 /// A shoddy framebuffer for terminal applications.
 ///
 /// The idea is that you create a [`Framebuffer`], draw a bunch of text and
@@ -114,6 +121,7 @@ pub struct Framebuffer {
     contrast_colors: [Cell<(StraightRgba, StraightRgba)>; CACHE_TABLE_SIZE],
     background_fill: StraightRgba,
     foreground_fill: StraightRgba,
+    cursor_style: CursorStyle,
 }
 
 impl Framebuffer {
@@ -132,7 +140,12 @@ impl Framebuffer {
                 CACHE_TABLE_SIZE],
             background_fill: DEFAULT_THEME[IndexedColor::Background as usize],
             foreground_fill: DEFAULT_THEME[IndexedColor::Foreground as usize],
+            cursor_style: CursorStyle::Line,
         }
+    }
+
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
     }
 
     /// Sets the base color palette.
@@ -612,6 +625,8 @@ impl Framebuffer {
         // as it uses CUP sequences to reposition the cursor for writing.
         if result.len() > OUTPUT_PREFIX_LEN || back.cursor != front.cursor {
             if back.cursor.pos.x >= 0 && back.cursor.pos.y >= 0 {
+                let style =
+                    if back.cursor.overtype { CursorStyle::Block } else { self.cursor_style };
                 // CUP to the cursor position.
                 // DECSCUSR to set the cursor style.
                 // DECTCEM to show the cursor.
@@ -621,7 +636,7 @@ impl Framebuffer {
                     "\x1b[{};{}H\x1b[{} q\x1b[?25h",
                     back.cursor.pos.y + 1,
                     back.cursor.pos.x + 1,
-                    if back.cursor.overtype { 1 } else { 5 }
+                    style as u8
                 );
             } else {
                 // DECTCEM to hide the cursor.
