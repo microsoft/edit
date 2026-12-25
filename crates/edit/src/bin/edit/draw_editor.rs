@@ -66,8 +66,19 @@ fn draw_search(ctx: &mut Context, state: &mut State) {
     ctx.attr_background_rgba(ctx.indexed(IndexedColor::White));
     ctx.attr_foreground_rgba(ctx.indexed(IndexedColor::Black));
     {
-        if ctx.contains_focus() && ctx.consume_shortcut(vk::ESCAPE) {
-            state.wants_search.kind = StateSearchKind::Hidden;
+        if ctx.contains_focus() {
+            if ctx.consume_shortcut(vk::ESCAPE) {
+                state.wants_search.kind = StateSearchKind::Hidden;
+            } else if ctx.consume_shortcut(kbmod::ALT | vk::C) {
+                state.search_options.match_case = !state.search_options.match_case;
+                action = Some(SearchAction::Search);
+            } else if ctx.consume_shortcut(kbmod::ALT | vk::W) {
+                state.search_options.whole_word = !state.search_options.whole_word;
+                action = Some(SearchAction::Search);
+            } else if ctx.consume_shortcut(kbmod::ALT | vk::R) {
+                state.search_options.use_regex = !state.search_options.use_regex;
+                action = Some(SearchAction::Search);
+            }
         }
 
         ctx.table_begin("needle");
