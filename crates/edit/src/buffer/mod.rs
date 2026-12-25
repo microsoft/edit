@@ -300,6 +300,10 @@ pub struct TextBuffer {
     word_wrap_enabled: bool,
     tab_size: CoordType,
     indent_with_tabs: bool,
+    auto_indent: bool,
+    trim_auto_whitespace: bool,
+    auto_whitespace: Range<usize>,
+    auto_whitespace_generation: u32,
     line_highlight_enabled: bool,
     language: Option<&'static Language>,
     ruler: CoordType,
@@ -351,6 +355,10 @@ impl TextBuffer {
             word_wrap_enabled: false,
             tab_size: 4,
             indent_with_tabs: false,
+            auto_indent: false,
+            trim_auto_whitespace: false,
+            auto_whitespace: 0..0,
+            auto_whitespace_generation: 0,
             line_highlight_enabled: false,
             language: None,
             ruler: 0,
@@ -608,6 +616,17 @@ impl TextBuffer {
         self.indent_with_tabs = indent_with_tabs;
     }
 
+    /// Whether a newline copies the indentation of the line it splits.
+    pub fn set_auto_indent(&mut self, enabled: bool) {
+        self.auto_indent = enabled;
+    }
+
+    /// Whether previous auto-indentation is removed,
+    /// once the user writes elsewhere or presses Enter.
+    pub fn set_trim_auto_whitespace(&mut self, enabled: bool) {
+        self.trim_auto_whitespace = enabled;
+    }
+
     /// Sets whether the line the cursor is on should be highlighted.
     pub fn set_line_highlight_enabled(&mut self, enabled: bool) {
         self.line_highlight_enabled = enabled;
@@ -738,7 +757,7 @@ impl TextBuffer {
         self.buffer.clear();
 
         let done = read == 0;
-        if self.encoding == "UTF-8" {
+        if self.encoding.starts_with("UTF-8") {
             self.read_file_as_utf8(file, buf, first_chunk_len, done)?;
         } else {
             self.read_file_with_icu(file, buf, first_chunk_len, done)?;
@@ -1212,7 +1231,7 @@ impl TextBuffer {
 
         // If we previously searched through the entire document and found 0 matches,
         // then we can avoid searching again.
-        if search.no_matches {
+        if search.no_matches && search.buffer_generation == self.buffer.generation() {
             return Ok(());
         }
 
@@ -1243,7 +1262,7 @@ impl TextBuffer {
         // Editors traditionally replace the previous search hit, not the next possible one.
         if let Some(search) = &self.search {
             let search = unsafe { &mut *search.get() };
-            if search.selection_generation == self.selection_generation {
+            if !search.no_matches && search.selection_generation == self.selection_generation {
                 let scratch = scratch_arena(None);
                 let zero_width = self.selection.is_none();
                 let parsed_replacements =
@@ -1391,6 +1410,7 @@ impl TextBuffer {
         if search.buffer_generation != self.buffer.generation() {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
+            search.no_matches = false;
             search.next_search_offset = offset;
         } else if search.next_search_offset != offset {
             search.next_search_offset = offset;
@@ -2371,32 +2391,59 @@ impl TextBuffer {
     }
 
     fn write(&mut self, text: &[u8], at: Cursor, raw: bool) {
-        let mut edit_begun = false;
-
         // If we have an active selection, writing an empty `text`
         // will still delete the selection. As such, we check this first.
-        if let Some((beg, end)) = self.selection_range_internal(false) {
-            self.edit_begin(HistoryType::Write, beg);
-            self.edit_delete(end);
+        let (mut beg, mut end) = self.selection_range_internal(false).unwrap_or((at, at));
+        if text.is_empty() && beg.offset == end.offset {
+            return;
+        }
+
+        let mut indentation = 0;
+        if matches!(text.first(), Some(b'\r' | b'\n')) {
+            // Imagine the cursor "|" is in the text "  foo|bar". If you
+            // press Enter (\r) we want "  foo\n  bar". This calculates
+            // the indent of "  foo" so we can use it in the loop below.
+            if !raw && self.auto_indent {
+                indentation = self.measure_indent_before(beg);
+            }
+
+            // Enter on an auto-indented blank line replaces its whitespace,
+            // effectively moving it down to the new line.
+            //
+            // Raw writes should not intermingle with canonical auto-indentation, however.
+            // E.g. imagine selecting only the last whitespace of a virtual indentation
+            // and then pasting "\nX". This should not remove the whitespace.
+            if !raw
+                && let Some(ws) = self.auto_whitespace_range()
+                && beg.offset >= ws.start
+                && end.offset <= ws.end
+            {
+                beg = self.cursor_move_to_offset_internal(beg, ws.start);
+                end = self.cursor_move_to_offset_internal(beg, ws.end);
+            }
+        }
+
+        // Any other write elsewhere removes a previous auto-indent.
+        (beg, end) = self.trim_auto_whitespace(HistoryType::Write, beg, end);
+
+        self.edit_begin(HistoryType::Write, beg);
+        self.edit_delete(end);
+
+        // Zero-width search hits have no selection, but Search & Replace
+        // relies on `selection_generation` staying unchanged.
+        if self.selection.is_some() {
             self.set_selection(None);
-            edit_begun = true;
         }
 
         // If the text is empty the remaining code won't do anything,
         // allowing us to exit early.
         if text.is_empty() {
-            // ...we still need to end any active edit session though.
-            if edit_begun {
-                self.edit_end();
-            }
+            self.edit_end();
             return;
         }
 
-        if !edit_begun {
-            self.edit_begin(HistoryType::Write, at);
-        }
-
         let mut offset = 0;
+        let mut auto_whitespace = None;
         let scratch = scratch_arena(None);
         let mut newline_buffer = BString::empty();
 
@@ -2443,68 +2490,63 @@ impl TextBuffer {
                 break;
             }
 
-            // First, write the newline.
-            newline_buffer.clear();
-            newline_buffer.push_str(&*scratch, self.newline_format.as_str());
+            // Skip the run of CR/LF/CRLF.
+            let mut newlines = 0;
+            while let Some(&b) = text.get(offset)
+                && (b == b'\r' || b == b'\n')
+            {
+                newlines += 1;
+                offset += 1;
+                if b == b'\r' && text.get(offset) == Some(&b'\n') {
+                    offset += 1;
+                }
+            }
 
-            if !raw {
+            let mut tabs = 0;
+            let mut spaces = 0;
+            let mut trim = false;
+            if !raw && self.auto_indent {
                 // We'll give the next line the same indentation as the previous one.
                 // This block figures out how much that is. We can't reuse that value,
                 // because "  a\n  a\n" should give the 3rd line a total indentation of 4.
                 // Assuming your terminal has bracketed paste, this won't be a concern though.
                 // (If it doesn't, use a different terminal.)
-                let line_beg = self.goto_line_start(self.cursor, self.cursor.logical_pos.y);
-                let limit = self.cursor.offset;
-                let mut off = line_beg.offset;
-                let mut newline_indentation = 0;
-
-                'outer: while off < limit {
-                    let chunk = self.read_forward(off);
-                    let chunk = &chunk[..chunk.len().min(limit - off)];
-
-                    for &c in chunk {
-                        if c == b' ' {
-                            newline_indentation += 1;
-                        } else if c == b'\t' {
-                            newline_indentation += self.tab_size_eval(newline_indentation);
-                        } else {
-                            break 'outer;
-                        }
-                    }
-
-                    off += chunk.len();
+                if !line.is_empty() {
+                    indentation = self.measure_indent_before(self.cursor);
                 }
 
                 // If tabs are enabled, add as many tabs as we can.
+                // If tabs are disabled, or if the indentation wasn't a multiple
+                // of the tab size, add spaces to make up the difference.
+                spaces = indentation as usize;
                 if self.indent_with_tabs {
-                    let tab_count = newline_indentation / self.tab_size;
-                    newline_buffer.push_repeat(&*scratch, '\t', tab_count as usize);
-                    newline_indentation -= tab_count * self.tab_size;
+                    tabs = spaces / self.tab_size as usize;
+                    spaces -= tabs * self.tab_size as usize;
                 }
 
-                // If tabs are disabled, or if the indentation wasn't a multiple of the tab size,
-                // add spaces to make up the difference.
-                newline_buffer.push_repeat(&*scratch, ' ', newline_indentation as usize);
+                // Pressing Enter at "  foo|bar" produces "  foo\n  bar".
+                // The indentation belongs to "bar", so we must not trim it later.
+                // Each Enter in a batch moves "bar" down again, just like typing them one at a time.
+                trim = self.trim_auto_whitespace
+                    && indentation != 0
+                    && matches!(
+                        self.read_forward(self.active_edit_off).first(),
+                        None | Some(b'\r' | b'\n')
+                    );
+            }
+
+            newline_buffer.clear();
+            for i in 1..=newlines {
+                newline_buffer.push_str(&*scratch, self.newline_format.as_str());
+                if i == newlines || !trim {
+                    newline_buffer.push_repeat(&*scratch, '\t', tabs);
+                    newline_buffer.push_repeat(&*scratch, ' ', spaces);
+                }
             }
 
             self.edit_write(newline_buffer.as_bytes());
-
-            // Skip one CR/LF/CRLF.
-            if offset >= text.len() {
-                break;
-            }
-            if text[offset] == b'\r' {
-                offset += 1;
-            }
-            if offset >= text.len() {
-                break;
-            }
-            if text[offset] == b'\n' {
-                offset += 1;
-            }
-            if offset >= text.len() {
-                break;
-            }
+            auto_whitespace =
+                trim.then_some(self.active_edit_off - tabs - spaces..self.active_edit_off);
         }
 
         // POSIX mandates that all valid lines end in a newline.
@@ -2525,6 +2567,13 @@ impl TextBuffer {
         }
 
         self.edit_end();
+
+        if let Some(auto_whitespace) = auto_whitespace
+            && auto_whitespace.end == self.cursor.offset
+        {
+            self.auto_whitespace = auto_whitespace;
+            self.auto_whitespace_generation = self.buffer.generation();
+        }
     }
 
     /// Deletes 1 grapheme cluster from the buffer.
@@ -2557,11 +2606,52 @@ impl TextBuffer {
             }
         };
 
+        self.delete_range(beg, end);
+    }
+
+    fn delete_range(&mut self, beg: Cursor, end: Cursor) {
+        let (beg, end) = self.trim_auto_whitespace(HistoryType::Delete, beg, end);
         self.edit_begin(HistoryType::Delete, beg);
         self.edit_delete(end);
         self.edit_end();
-
         self.set_selection(None);
+    }
+
+    fn measure_indent_before(&self, cursor: Cursor) -> CoordType {
+        let line_beg = self.goto_line_start(cursor, cursor.logical_pos.y);
+        self.measure_indent_internal(line_beg.offset, cursor.column).1
+    }
+
+    fn auto_whitespace_range(&self) -> Option<Range<usize>> {
+        (self.auto_whitespace_generation == self.buffer.generation()
+            && !self.auto_whitespace.is_empty())
+        .then(|| self.auto_whitespace.clone())
+    }
+
+    /// Removes the auto-whitespace, if the edit of `beg..end` happens elsewhere.
+    /// Returns the range adjusted for the removal.
+    fn trim_auto_whitespace(
+        &mut self,
+        history_type: HistoryType,
+        mut beg: Cursor,
+        mut end: Cursor,
+    ) -> (Cursor, Cursor) {
+        if let Some(ws) = self.auto_whitespace_range()
+            && (beg.offset.max(end.offset) < ws.start || beg.offset.min(end.offset) > ws.end)
+        {
+            let start = self.cursor_move_to_offset_internal(beg, ws.start);
+            let stop = self.cursor_move_to_offset_internal(start, ws.end);
+
+            // The trim is treated as a regular edit that joins the next one.
+            // This way, undo restores the whitespace.
+            self.edit_begin(history_type, start);
+            self.edit_delete(stop);
+            self.edit_end();
+
+            beg = self.cursor_move_to_logical_internal(self.cursor, beg.logical_pos);
+            end = self.cursor_move_to_logical_internal(beg, end.logical_pos);
+        }
+        (beg, end)
     }
 
     /// Returns the logical position of the first character on this line.
@@ -2714,7 +2804,6 @@ impl TextBuffer {
 
             // Here would technically just do `self.delete(CursorMovement::Grapheme, -delta);`
             // but since we already got the `line_start`, etc., this is a bit more straightforward.
-            let to = self.cursor;
             let from = if granularity == CursorMovement::Grapheme {
                 self.cursor_move_to_logical_internal(
                     line_start,
@@ -2723,9 +2812,7 @@ impl TextBuffer {
             } else {
                 line_start
             };
-            self.edit_begin(HistoryType::Delete, from);
-            self.edit_delete(to);
-            self.edit_end();
+            self.delete_range(from, self.cursor);
             return;
         }
 
@@ -2763,6 +2850,19 @@ impl TextBuffer {
 
         self.edit_begin_grouping();
         {
+            // The cut below targets the neighboring line, not the lines the user is moving.
+            // Commit the indentation if we're moving it, otherwise trim it before the cut.
+            // TODO: This is kind of fugly. I would prefer if we didn't have to measure twice. But how?
+            if let Some(ws) = self.auto_whitespace_range() {
+                let start = self.cursor_move_to_offset_internal(cursor, ws.start);
+                if (beg..=end).contains(&start.logical_pos.y) {
+                    self.auto_whitespace = 0..0;
+                } else {
+                    let stop = self.cursor_move_to_offset_internal(start, ws.end);
+                    self.delete_range(start, stop);
+                }
+            }
+
             // Let's say this is `MoveLineDirection::Up`.
             // In that case, we'll cut (remove) the line above the selection here...
             self.cursor_move_to_logical(Point { x: 0, y: cut });
@@ -2780,7 +2880,7 @@ impl TextBuffer {
             // and there's no trailing newline, we'll have failed to reach
             // that end in which case `logical_pos.y != past`.
             if line.is_empty() || self.cursor.logical_pos.y != paste {
-                self.write_canon(b"\n");
+                self.write_raw(b"\n");
             }
             if !line.is_empty() {
                 self.write_raw(&line);
@@ -2813,10 +2913,7 @@ impl TextBuffer {
         self.buffer.extract_raw(beg.offset..end.offset, &mut out, 0);
 
         if delete && !out.is_empty() {
-            self.edit_begin(HistoryType::Delete, beg);
-            self.edit_delete(end);
-            self.edit_end();
-            self.set_selection(None);
+            self.delete_range(beg, end);
         }
 
         // Line copies (= Ctrl+C when there's no selection) always end with a newline.
@@ -3607,6 +3704,88 @@ mod tests {
         innert(buf, before, expected.as_ref());
     }
 
+    fn prep_auto_indent(text: &str) -> TextBuffer {
+        let mut buf = prep_buffer(text);
+        buf.set_auto_indent(true);
+        buf.set_trim_auto_whitespace(true);
+        buf.cursor_move_to_logical(Point::MAX);
+        buf
+    }
+
+    #[test]
+    fn test_auto_indent() {
+        for (initial, input, auto_indent, trim, expected) in [
+            ("  x", "\n\n", true, true, "  x\n\n  "),
+            ("  xy", "\n\n", true, true, "  x\n  \n  y"),
+            ("  x", "\n\n", true, false, "  x\n  \n  "),
+            ("  x", "\n\n", false, true, "  x\n\n"),
+            ("  x", "\n\n\t x\n", true, true, "  x\n\n     x\n     "),
+        ] {
+            // Typing one key at a time and batched input must produce the same result.
+            for chunk_size in [1, input.len()] {
+                let mut buf = prep_buffer(initial);
+                buf.set_auto_indent(auto_indent);
+                buf.set_trim_auto_whitespace(trim);
+                buf.cursor_move_to_offset(3);
+                for chunk in input.as_bytes().chunks(chunk_size) {
+                    buf.write_canon(chunk);
+                }
+                assert_eq!(
+                    buffer_stored_bytes(&buf),
+                    expected.as_bytes(),
+                    "{input:?}, {chunk_size}"
+                );
+            }
+        }
+    }
+
+    // Writing anywhere but on the auto-whitespace trims it.
+    // Pressing Enter on it replaces it.
+    #[test]
+    fn test_trim_auto_whitespace() {
+        // Writing elsewhere trims the indentation. Pressing Enter on it replaces it.
+        for (offset, text, expected) in
+            [(0, "X", "X    a\r\n"), (9, "\n", "    a\r\n\r\n  "), (9, "X", "    a\r\n  X  ")]
+        {
+            let mut buf = prep_auto_indent("    a");
+            buf.set_crlf(true);
+            buf.set_word_wrap(true);
+            buf.set_width(3);
+            buf.write_canon(b"\n");
+            buf.cursor_move_to_offset(offset);
+            let before = buffer_state(&buf);
+            buf.write_canon(text.as_bytes());
+            assert_round_trip(&mut buf, &before, expected);
+        }
+
+        // Unindenting or cutting the next line must also trim the indentation.
+        let mut buf = prep_auto_indent("  a\n    b\n");
+        buf.cursor_move_to_offset(3);
+        buf.write_canon(b"\n");
+        buf.cursor_move_to_offset(11);
+        let before = buffer_state(&buf);
+        buf.backspace_with_auto_unindent(CursorMovement::Grapheme);
+        assert_round_trip(&mut buf, &before, "  a\n\nb\n");
+
+        buf.undo();
+        let mut clipboard = Clipboard::default();
+        buf.cut(&mut clipboard);
+        assert_eq!(clipboard.read(), b"    b\n");
+        assert_round_trip(&mut buf, &before, "  a\n\n");
+    }
+
+    // A stale auto-whitespace range must never trim the user's text.
+    #[test]
+    fn test_trim_auto_whitespace_after_undo() {
+        let mut buf = prep_auto_indent("  a\nbbb");
+        buf.cursor_move_to_offset(3);
+        buf.write_canon(b"\n");
+        buf.undo();
+        buf.cursor_move_to_logical(Point::MAX);
+        buf.write_canon(b"!");
+        assert_eq!(buffer_stored_bytes(&buf), b"  a\nbbb!");
+    }
+
     // Successive writes must remain one undo step even when they extend an existing grapheme.
     #[test]
     fn test_undo_redo_typing_run() {
@@ -4024,9 +4203,8 @@ mod tests {
         }
     }
 
-    // Moving selected lines combines a cut and paste that must replay as one edit with the selection restored.
     #[test]
-    fn test_undo_redo_move_lines() {
+    fn test_move_lines() {
         for (crlf, beg, end, direction, expected) in [
             (false, 1, 2, MoveLineDirection::Up, "bb\ncc\naa\ndd\n"),
             (true, 2, 1, MoveLineDirection::Down, "aa\r\ndd\r\nbb\r\ncc\r\n"),
@@ -4037,6 +4215,20 @@ mod tests {
             buf.set_crlf(crlf);
             buf.cursor_move_to_logical(Point { x: 1, y: beg });
             buf.selection_update_logical(Point { x: 1, y: end });
+
+            let before = buffer_state(&buf);
+            buf.move_selected_lines(direction);
+            assert_round_trip(&mut buf, &before, expected);
+        }
+
+        // Test moving auto-indented lines
+        for (y, direction, expected) in
+            [(1, MoveLineDirection::Down, "  a\nb\n  \n"), (2, MoveLineDirection::Up, "  a\nb\n\n")]
+        {
+            let mut buf = prep_auto_indent("  a\nb\n");
+            buf.cursor_move_to_offset(3);
+            buf.write_canon(b"\n");
+            buf.cursor_move_to_logical(Point { x: 0, y });
 
             let before = buffer_state(&buf);
             buf.move_selected_lines(direction);
@@ -4196,6 +4388,25 @@ mod tests {
             let before = buffer_state(&buf);
             buf.find_and_replace_all("foo", Default::default(), b"FooFoo").unwrap();
             assert_round_trip(&mut buf, &before, expected);
+        }
+    }
+
+    #[test]
+    fn test_find_after_edit_without_match() {
+        let mut buf = prep_buffer("bar ");
+        buf.find_and_select("foo", Default::default()).unwrap();
+        assert!(!buf.has_selection());
+
+        // A miss isn't a zero-width match.
+        buf.find_and_replace("foo", Default::default(), b"x").unwrap();
+        assert_eq!(buffer_stored_bytes(&buf), b"bar ");
+
+        buf.write_raw(b"foo foo ");
+
+        for expected in [(0, 3), (4, 7), (0, 3)] {
+            buf.find_and_select("foo", Default::default()).unwrap();
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), expected);
         }
     }
 

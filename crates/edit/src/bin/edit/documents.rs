@@ -7,9 +7,10 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::{fs, io};
 
-use edit::buffer::{RcTextBuffer, TextBuffer};
+use edit::buffer::TextBuffer;
 use edit::helpers::{CoordType, Point};
 use edit::lsh::{FILE_ASSOCIATIONS, Language, process_file_associations};
+use edit::tui::{RcTextBufferView, TextBufferView};
 use edit::{path, sys};
 
 use crate::apperr;
@@ -48,7 +49,7 @@ pub enum DiskChange {
 }
 
 pub struct Document {
-    pub buffer: RcTextBuffer,
+    pub view: RcTextBufferView,
     pub path: Option<PathBuf>,
     pub dir: Option<DisplayablePathBuf>,
     pub filename: String,
@@ -81,7 +82,7 @@ impl Document {
             self.pending_version = None;
             return Ok(DiskChange::None);
         }
-        if self.buffer.borrow().is_dirty() {
+        if self.view.buffer.borrow().is_dirty() {
             self.pending_version = None;
             if !self.conflict_reported {
                 self.conflict_reported = true;
@@ -126,7 +127,7 @@ impl Document {
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, "file changed on disk").into());
         }
         let mut file = DocumentManager::open_for_writing(path)?;
-        self.buffer.borrow_mut().write_file(&mut file)?;
+        self.view.buffer.borrow_mut().write_file(&mut file)?;
         let version = file_version(&file, path)?;
         self.file_id = Some(sys::file_id(Some(&file), path)?);
         self.disk_version = Some(version);
@@ -143,7 +144,7 @@ impl Document {
         let path = self.path.as_ref().unwrap().as_path();
         let mut file = DocumentManager::open_for_reading(path)?;
         let version = file_version(&file, path)?;
-        self.buffer.borrow_mut().reload_file(&mut file, encoding, || {
+        self.view.buffer.borrow_mut().reload_file(&mut file, encoding, || {
             if version_at_path(path)?.as_ref() == Some(&version) {
                 Ok(())
             } else {
@@ -165,7 +166,11 @@ impl Document {
         self.dir = Some(DisplayablePathBuf::from_path(dir));
         self.path = Some(path);
 
-        self.buffer.borrow_mut().set_ruler(if self.filename == "COMMIT_EDITMSG" { 72 } else { 0 });
+        self.view.buffer.borrow_mut().set_ruler(if self.filename == "COMMIT_EDITMSG" {
+            72
+        } else {
+            0
+        });
         self.update_language();
     }
 
@@ -180,7 +185,7 @@ impl Document {
     }
 
     fn update_language(&mut self) {
-        self.buffer.borrow_mut().set_language(self.get_language());
+        self.view.buffer.borrow_mut().set_language(self.get_language());
     }
 
     fn get_language(&self) -> Option<&'static Language> {
@@ -191,7 +196,7 @@ impl Document {
         if let Some(path) = &self.path {
             let settings = Settings::borrow();
             if let Some(lang) = process_file_associations(&settings.file_associations, path) {
-                return Some(lang);
+                return lang;
             }
             if let Some(lang) = process_file_associations(FILE_ASSOCIATIONS, path) {
                 return Some(lang);
@@ -205,7 +210,7 @@ impl Document {
     /// A negative line counts backwards from the end
     /// of the document, e.g. -1 is the last line.
     pub fn cursor_move_to_goto(&self, goto: Point) {
-        let mut tb = self.buffer.borrow_mut();
+        let mut tb = self.view.buffer.borrow_mut();
         let x = goto.x.saturating_sub(1);
         let y = if goto.y < 0 {
             tb.logical_line_count().saturating_add(goto.y)
@@ -284,9 +289,8 @@ impl DocumentManager {
     }
 
     pub fn add_untitled(&mut self) -> apperr::Result<&mut Document> {
-        let buffer = Self::create_buffer()?;
         let mut doc = Document {
-            buffer,
+            view: Self::create_view()?,
             path: None,
             dir: Default::default(),
             filename: Default::default(),
@@ -333,16 +337,13 @@ impl DocumentManager {
             return Ok(doc);
         }
 
-        let buffer = Self::create_buffer()?;
-        {
-            if let Some(file) = &mut file {
-                let mut tb = buffer.borrow_mut();
-                tb.read_file(file, None)?;
-            }
+        let view = Self::create_view()?;
+        if let Some(file) = &mut file {
+            view.buffer.borrow_mut().read_file(file, None)?;
         }
 
         let mut doc = Document {
-            buffer,
+            view,
             path: None,
             dir: None,
             filename: Default::default(),
@@ -358,7 +359,7 @@ impl DocumentManager {
         if let Some(active) = self.active()
             && active.path.is_none()
             && active.file_id.is_none()
-            && !active.buffer.borrow().is_dirty()
+            && !active.view.buffer.borrow().is_dirty()
         {
             // If the current document is a pristine Untitled document with no
             // name and no ID, replace it with the new document.
@@ -393,7 +394,7 @@ impl DocumentManager {
 
     pub fn reflow_all(&self) {
         for doc in &self.list {
-            let mut tb = doc.buffer.borrow_mut();
+            let mut tb = doc.view.buffer.borrow_mut();
             tb.reflow();
         }
     }
@@ -416,15 +417,20 @@ impl DocumentManager {
         File::create(path).map_err(apperr::Error::from)
     }
 
-    fn create_buffer() -> apperr::Result<RcTextBuffer> {
+    fn create_view() -> apperr::Result<RcTextBufferView> {
         let buffer = TextBuffer::new_rc(false)?;
         {
+            let settings = Settings::borrow();
             let mut tb = buffer.borrow_mut();
+            tb.set_auto_indent(settings.auto_indent);
+            tb.set_trim_auto_whitespace(settings.trim_auto_whitespace);
             tb.set_insert_final_newline(!cfg!(windows)); // As mandated by POSIX.
             tb.set_margin_enabled(true);
             tb.set_line_highlight_enabled(true);
         }
-        Ok(buffer)
+        let view = TextBufferView::new_rc(buffer);
+        view.set_scroll_beyond_last_line(Settings::borrow().scroll_beyond_last_line);
+        Ok(view)
     }
 }
 
@@ -528,19 +534,22 @@ mod tests {
         let doc = manager.active_mut().unwrap();
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Reloaded);
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"after external formatting");
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"after external formatting");
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
 
-        doc.buffer.borrow_mut().mark_as_dirty();
+        doc.view.buffer.borrow_mut().mark_as_dirty();
         fs::write(&file.0, "external edit").unwrap();
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Conflict);
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"after external formatting");
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"after external formatting");
         assert!(doc.save(None).is_err());
         assert_eq!(fs::read(&file.0).unwrap(), b"external edit");
         manager.reopen_path(&file.0).unwrap();
-        assert_eq!(manager.active().unwrap().buffer.borrow().read_forward(0), b"external edit");
-        assert!(!manager.active().unwrap().buffer.borrow().is_dirty());
+        assert_eq!(
+            manager.active().unwrap().view.buffer.borrow().read_forward(0),
+            b"external edit"
+        );
+        assert!(!manager.active().unwrap().view.buffer.borrow().is_dirty());
         let doc = manager.active_mut().unwrap();
         fs::write(&file.0, "another external edit").unwrap();
         assert!(doc.save(None).is_err());
@@ -590,14 +599,14 @@ mod tests {
         let file = TestFile::new("saved text");
         let mut manager = DocumentManager::default();
         let doc = manager.add_file_path(&file.0).unwrap();
-        doc.buffer.borrow_mut().mark_as_dirty();
+        doc.view.buffer.borrow_mut().mark_as_dirty();
         fs::write(&file.0, "external edit").unwrap();
 
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Conflict);
         // "Keep Changes" dismisses the warning without reopening the document.
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"saved text");
-        assert!(doc.buffer.borrow().is_dirty());
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"saved text");
+        assert!(doc.view.buffer.borrow().is_dirty());
         assert!(doc.save(None).is_err());
         assert_eq!(fs::read(&file.0).unwrap(), b"external edit");
     }
@@ -607,12 +616,12 @@ mod tests {
         let file = TestFile::new("saved text");
         let mut manager = DocumentManager::default();
         let doc = manager.add_file_path(&file.0).unwrap();
-        doc.buffer.borrow_mut().mark_as_dirty();
+        doc.view.buffer.borrow_mut().mark_as_dirty();
         fs::write(&file.0, "external edit").unwrap();
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Conflict);
         assert!(!manager.has_pending_reloads());
 
-        manager.active_mut().unwrap().buffer.borrow_mut().mark_as_clean();
+        manager.active_mut().unwrap().view.buffer.borrow_mut().mark_as_clean();
         assert!(manager.check_for_changes().is_empty());
         assert!(manager.has_pending_reloads());
         assert_eq!(manager.check_for_changes()[0].1.as_ref().unwrap(), &DiskChange::Reloaded);
@@ -624,14 +633,14 @@ mod tests {
         let file = TestFile::new("unsaved text");
         let mut manager = DocumentManager::default();
         let doc = manager.add_file_path(&file.0).unwrap();
-        doc.buffer.borrow_mut().mark_as_dirty();
+        doc.view.buffer.borrow_mut().mark_as_dirty();
         fs::remove_file(&file.0).unwrap();
 
         // "Reopen" cannot discard edits if the file is temporarily missing.
         assert!(manager.reopen_path(&file.0).is_err());
         let doc = manager.active().unwrap();
-        assert!(doc.buffer.borrow().is_dirty());
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"unsaved text");
+        assert!(doc.view.buffer.borrow().is_dirty());
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"unsaved text");
     }
 
     #[test]
@@ -644,7 +653,7 @@ mod tests {
 
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::None);
         assert_eq!(doc.check_for_changes().unwrap(), DiskChange::Reloaded);
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"new file");
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"new file");
     }
 
     #[test]
@@ -652,19 +661,20 @@ mod tests {
         let file = TestFile::new("first line\nsecond line");
         let mut manager = DocumentManager::default();
         let doc = manager.add_file_path(&file.0).unwrap();
-        doc.buffer.borrow_mut().cursor_move_to_logical(Point { x: 3, y: 1 });
-        let cursor = doc.buffer.borrow().cursor_logical_pos();
+        doc.view.buffer.borrow_mut().cursor_move_to_logical(Point { x: 3, y: 1 });
+        let cursor = doc.view.buffer.borrow().cursor_logical_pos();
         let mut open = File::open(&file.0).unwrap();
         assert!(
-            doc.buffer
+            doc.view
+                .buffer
                 .borrow_mut()
                 .reload_file(&mut open, None, || {
                     Err(io::Error::other("interrupted read").into())
                 })
                 .is_err()
         );
-        assert_eq!(doc.buffer.borrow().read_forward(0), b"first line\nsecond line");
-        assert_eq!(doc.buffer.borrow().cursor_logical_pos(), cursor);
+        assert_eq!(doc.view.buffer.borrow().read_forward(0), b"first line\nsecond line");
+        assert_eq!(doc.view.buffer.borrow().cursor_logical_pos(), cursor);
     }
 
     #[test]

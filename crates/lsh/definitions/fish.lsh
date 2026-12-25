@@ -1,0 +1,57 @@
+#[display_name = "Fish"]
+#[path = "**/*.fish"]
+pub fn fish() {
+    until /$/ {
+        yield other;
+
+        if /#.*/ {
+            yield comment;
+        } else if /\\(?:\w+|.?)/ {
+            // Escaped characters, including \# and \$.
+        } else if /'/ {
+            loop {
+                if /\\['\\]/ {}
+                else if /'/ { yield string; break; }
+                yield string;
+                await input;
+            }
+        } else if /"/ {
+            loop {
+                yield string;
+                if /\\["$\\]/ {}
+                else if /\$\(/ {
+                    // Nested substitutions aren't supported.
+                    until /\)/ {
+                        if /"[^"]*"|'[^']*'/ {}
+                        yield variable;
+                        await input;
+                    }
+                    yield variable;
+                }
+                else if /\$+\w+(?:\[[\w.$\s-]+\])?/ { yield variable; }
+                else if /"/ { yield string; break; }
+                yield string;
+                await input;
+            }
+        } else if /\$+\w+(?:\[[\w.$\s-]+\])?/ {
+            yield variable;
+        } else if /(?:and|begin|break|case|continue|else|end|exit|for|if|in|not|or|return|switch|time|while|!)\>/ {
+            yield keyword.control;
+        } else if /function\>/ {
+            yield keyword.other;
+            if /\s+([\w.-]+)/ {
+                yield $1 as method;
+            }
+        } else if /(?:abbr|alias|argparse|builtin|command|eval|exec|set|source)\>/ {
+            yield keyword.other;
+        } else if /(?:true|false)\>/ {
+            yield constant.language;
+        } else if /[+-]?(?i:0x[\da-f]+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)\>/ {
+            yield constant.numeric;
+        } else if /[^\s;|&<>()'"$\\]+/ {
+            // Consume the whole word so foo#bar doesn't start a comment.
+        }
+
+        yield other;
+    }
+}

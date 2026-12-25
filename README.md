@@ -44,6 +44,36 @@ You can install the latest version with Homebrew:
 brew install msedit
 ```
 
+## Settings
+
+Edit is configured via a `settings.json` file, similar to VS Code.
+You can open it via File > Preferences.
+Changes take effect the next time Edit is started.
+
+```jsonc
+{
+    // Controls whether the editor will scroll beyond the last line. (default: true)
+    "editor.scrollBeyondLastLine": true,
+
+    // Controls whether the editor automatically adjusts the indentation when users type.
+    // - "none": The editor will not insert indentation automatically.
+    // - "keep": The editor will keep the current line's indentation. (default)
+    "editor.autoIndent": "keep",
+
+    // Remove trailing auto inserted whitespace. (default: true)
+    "editor.trimAutoWhitespace": true,
+
+    // Configure glob patterns of file associations to languages.
+    // Patterns will match on the path of a file if they contain a `/`
+    // and otherwise will match only the name of the file.
+    "files.associations": {
+        "*.foo": "plaintext", // "plaintext" allows you to disable highlighting
+        "*.bar": "markdown",
+        "**/config/*.conf": "properties"
+    }
+}
+```
+
 ## Build Instructions
 
 * [Install Rust](https://www.rust-lang.org/tools/install)
@@ -99,7 +129,6 @@ Additionally, this project assumes that the ICU exports symbols without `_` pref
 If your installation uses versioned exports, please set:
 * `EDIT_CFG_ICU_CPP_EXPORTS`:
   If set to `true`, it'll look for C++ symbols such as `_u_errorName`.
-  Enabled by default on macOS.
 * `EDIT_CFG_ICU_RENAMING_VERSION`:
   If set to a version number, such as `76`, it'll look for symbols such as `u_errorName_76`.
 

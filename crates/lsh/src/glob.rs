@@ -24,20 +24,16 @@ fn glob(pattern: &[u8], name: &[u8]) -> bool {
 // * Matching files by name (e.g., **/Cargo.toml)
 fn fast_path(pattern: &[u8], name: &[u8]) -> Option<bool> {
     // In either case, the glob must start with "**/".
-    let mut suffix = pattern.strip_prefix(b"**/")?;
-    if suffix.is_empty() {
-        return None;
-    }
+    let suffix = pattern.strip_prefix(b"**/")?;
 
     // Determine whether it's "**/" or "**/*".
-    let mut needs_dir_anchor = true;
-    if let Some(s) = suffix.strip_prefix(b"*") {
-        suffix = s;
-        needs_dir_anchor = false;
-    }
+    let (suffix, needs_dir_anchor) = match suffix {
+        [b'*', rest @ ..] => (rest, false),
+        _ => (suffix, true),
+    };
 
     // Restrict down to anything we can handle with a suffix check.
-    if suffix.is_empty() || contains_magic(suffix) {
+    if suffix.is_empty() || suffix.contains(&b'*') {
         return None;
     }
 
@@ -54,10 +50,6 @@ fn fast_path(pattern: &[u8], name: &[u8]) -> Option<bool> {
     )
 }
 
-fn contains_magic(pattern: &[u8]) -> bool {
-    pattern.contains(&b'*')
-}
-
 fn match_path_suffix(path: &[u8], suffix: &[u8]) -> bool {
     if path.len() < suffix.len() {
         return false;
@@ -67,15 +59,16 @@ fn match_path_suffix(path: &[u8], suffix: &[u8]) -> bool {
 
     #[cfg(windows)]
     {
-        path.iter().zip(suffix.iter()).all(|(a, b)| {
-            let a = if *a == b'\\' { b'/' } else { *a };
-            let b = if *b == b'\\' { b'/' } else { *b };
-            a.eq_ignore_ascii_case(&b)
-        })
+        suffix.iter().zip(path).all(|(&p, &n)| eq_path_byte(p, n))
     }
 
     #[cfg(not(windows))]
     path.eq_ignore_ascii_case(suffix)
+}
+
+fn eq_path_byte(pattern: u8, name: u8) -> bool {
+    let name = if cfg!(windows) && name == b'\\' { b'/' } else { name };
+    pattern.eq_ignore_ascii_case(&name)
 }
 
 // This code is based on https://research.swtch.com/glob.go
@@ -84,37 +77,38 @@ fn match_path_suffix(path: &[u8], suffix: &[u8]) -> bool {
 fn slow_path(pattern: &[u8], name: &[u8]) -> bool {
     let mut px = 0;
     let mut nx = 0;
-    let mut next_px = 0;
-    let mut next_nx = 0;
-    let mut is_double_star = false;
+    let mut star = None;
+    let mut double_star = None;
 
     while px < pattern.len() || nx < name.len() {
         if px < pattern.len() {
             match pattern[px] {
                 b'*' => {
                     // Try to match at nx. If that doesn't work out, restart at nx+1 next.
-                    next_px = px;
-                    next_nx = nx + 1;
+                    star = Some((px, nx + 1));
                     px += 1;
-                    is_double_star = false;
 
                     if px < pattern.len() && pattern[px] == b'*' {
                         px += 1;
-                        is_double_star = true;
+                        double_star = star.take();
 
-                        // For convenience, /**/ also matches /
+                        // /**/ can match a single /, but only at a directory boundary.
                         if px >= 3
                             && px < pattern.len()
                             && pattern[px] == b'/'
                             && pattern[px - 3] == b'/'
+                            && nx > 0
+                            && is_separator(name[nx - 1] as char)
                         {
                             px += 1;
                         }
+                    } else if nx == name.len() || is_separator(name[nx] as char) {
+                        star = None;
                     }
                     continue;
                 }
                 c => {
-                    if nx < name.len() && name[nx].eq_ignore_ascii_case(&c) {
+                    if nx < name.len() && eq_path_byte(c, name[nx]) {
                         px += 1;
                         nx += 1;
                         continue;
@@ -123,10 +117,9 @@ fn slow_path(pattern: &[u8], name: &[u8]) -> bool {
             }
         }
 
-        // Mismatch. Maybe restart.
-        if next_nx > 0
+        // Once * runs out of room in this component, ** can still try a later one.
+        if let Some((next_px, next_nx)) = star.or(double_star)
             && next_nx <= name.len()
-            && (is_double_star || !is_separator(name[next_nx - 1] as char))
         {
             px = next_px;
             nx = next_nx;
@@ -213,6 +206,7 @@ mod tests {
             ("a/**/c", "a/c", true),
             ("a/**/c", "b/c", false),
             ("a/**/c", "a/d", false),
+            ("a/**/c", "a/bc", false),
             ("a/**/c", "a/b/c", true),
             ("a/**/c", "a/b/d", false),
             ("a/**/c", "d/b/c", false),
@@ -235,6 +229,8 @@ mod tests {
             ("a**b*c", "a/XbYc", true),
             ("a**b*c", "aX/XbYc", true),
             ("a**b*c", "a/X/bYc", true),
+            ("a**b*c", "a/b/bc", true),
+            ("a/**/*c", "a/b/c", true),
             // - ** + **
             ("a**b**c", "abc", true),
             ("a**b**c", "aXbYc", true),
@@ -259,6 +255,12 @@ mod tests {
             ("**/Cargo.toml", "dir/sub/Cargo.toml", true),
             ("**/Cargo.toml", "Cargo.lock", false),
             ("**/Cargo.toml", "dir/Cargo.lock", false),
+            // Platform-specific separators
+            ("a*b", r"a\b", !cfg!(windows)),
+            ("a/**/c", r"a\c", cfg!(windows)),
+            (r"a\b", r"a\b", !cfg!(windows)),
+            ("**/a/b", r"a\b", cfg!(windows)),
+            (r"**/a\b", "a/b", false),
         ];
 
         for (pattern, name, expected) in tests {
