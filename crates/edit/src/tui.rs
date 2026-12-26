@@ -611,7 +611,9 @@ impl Tui {
             }
             Some(Input::Paste(paste)) => {
                 let clipboard = self.clipboard_mut();
-                clipboard.write(paste);
+                if !clipboard.matches_line_copy(&paste) {
+                    clipboard.write(paste);
+                }
                 clipboard.mark_as_synchronized();
                 input_keyboard = Some(kbmod::CTRL | vk::V);
             }

@@ -3,6 +3,8 @@
 
 //! Clipboard facilities for the editor.
 
+use crate::unicode;
+
 /// The builtin, internal clipboard of the editor.
 ///
 /// This is useful particularly when the terminal doesn't support
@@ -52,5 +54,10 @@ impl Clipboard {
     /// See [`Clipboard::is_line_copy`].
     pub fn write_was_line_copy(&mut self, line_copy: bool) {
         self.line_copy = line_copy;
+    }
+
+    pub fn matches_line_copy(&self, data: &[u8]) -> bool {
+        let line = unicode::strip_newline(data);
+        self.line_copy && line.len() < data.len() && line == unicode::strip_newline(&self.data)
     }
 }
