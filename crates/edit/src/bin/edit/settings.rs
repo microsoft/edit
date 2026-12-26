@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use edit::arena::{arena_format, read_to_string, scratch_arena};
 use edit::buffer::TextBuffer;
 use edit::cell::{Ref, SemiRefCell};
+use edit::framebuffer::CursorStyle;
 use edit::json;
 use edit::lsh::{LANGUAGES, Language};
 
@@ -14,6 +15,7 @@ pub struct Settings {
     pub trim_auto_whitespace: bool,
     pub file_associations: Vec<(String, Option<&'static Language>)>,
     pub scroll_beyond_last_line: bool,
+    pub cursor_style: CursorStyle,
 }
 
 struct SettingsCell(SemiRefCell<Settings>);
@@ -36,6 +38,7 @@ impl Settings {
             trim_auto_whitespace: true,
             file_associations: Vec::new(),
             scroll_beyond_last_line: true,
+            cursor_style: CursorStyle::Line,
         }
     }
 
@@ -112,6 +115,15 @@ impl Settings {
             self.scroll_beyond_last_line = value
                 .as_bool()
                 .ok_or(apperr::Error::SettingsInvalid("editor.scrollBeyondLastLine"))?;
+        }
+
+        if let Some(value) = root.get("editor.cursorStyle") {
+            self.cursor_style = match value.as_str() {
+                Some("line") => CursorStyle::Line,
+                Some("block") => CursorStyle::Block,
+                Some("underline") => CursorStyle::Underline,
+                _ => return Err(apperr::Error::SettingsInvalid("editor.cursorStyle")),
+            };
         }
 
         Ok(())

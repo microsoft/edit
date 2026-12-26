@@ -55,6 +55,8 @@ Changes take effect the next time Edit is started.
     // Controls whether the editor will scroll beyond the last line. (default: true)
     "editor.scrollBeyondLastLine": true,
 
+    "editor.cursorStyle": "line",
+
     // Controls whether the editor automatically adjusts the indentation when users type.
     // - "none": The editor will not insert indentation automatically.
     // - "keep": The editor will keep the current line's indentation. (default)
@@ -73,6 +75,9 @@ Changes take effect the next time Edit is started.
     }
 }
 ```
+
+`editor.cursorStyle` can be `"line"` (default), `"block"` or `"underline"`.
+Overtype mode always uses a block cursor.
 
 ## Build Instructions
 
