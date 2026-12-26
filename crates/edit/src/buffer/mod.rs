@@ -1405,8 +1405,14 @@ impl TextBuffer {
             // Now the search offset is no more at the start of the buffer.
             search.next_search_offset = range.end;
 
-            let beg = self.cursor_move_to_offset_internal(self.cursor, range.start);
+            let mut beg = self.cursor_move_to_offset_internal(self.cursor, range.start);
             let end = self.cursor_move_to_offset_internal(beg, range.end);
+
+            // CRLF is a single grapheme. If only its LF was matched (e.g. by the regex `\n`),
+            // `beg` got rounded up to the next line. Include the CR so that the newline is selected.
+            if !range.is_empty() && beg.offset > range.start && beg.logical_pos.x == 0 {
+                beg = self.cursor_move_to_offset_internal(beg, range.start - 1);
+            }
 
             unsafe { self.set_cursor(end) };
             self.make_cursor_visible();
@@ -2369,6 +2375,8 @@ impl TextBuffer {
         // will still delete the selection. As such, we check this first.
         let (mut beg, mut end) = self.selection_range_internal(false).unwrap_or((at, at));
         if text.is_empty() && beg.offset == end.offset {
+            // Search & Replace resumes its search here, even if there was nothing to replace.
+            self.active_edit_off = end.offset;
             return;
         }
 
@@ -4428,5 +4436,47 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    // Replacing a zero-width match with nothing doesn't edit the buffer, but must still advance the search.
+    #[test]
+    fn test_replace_zero_width_with_nothing() {
+        let options = SearchOptions { use_regex: true, ..Default::default() };
+
+        for (pattern, expected) in [("[ \t]*$", "a\nb\n\nc"), ("^", "a  \nb\n\nc\t")] {
+            let mut buf = prep_buffer("a  \nb\n\nc\t");
+            buf.find_and_replace_all(pattern, options, b"").unwrap();
+            assert_eq!(buffer_stored_bytes(&buf), expected.as_bytes(), "{pattern:?}");
+        }
+
+        let mut buf = prep_buffer("a\nb\nc");
+        for expected in [0, 2, 4, 0] {
+            buf.find_and_replace("^", options, b"").unwrap();
+            assert_eq!(buf.cursor_offset(), expected);
+        }
+    }
+
+    // The regex `\n` must select all of a CRLF, because we can't select (and thus replace) half a grapheme.
+    #[test]
+    fn test_replace_crlf() {
+        let options = SearchOptions { use_regex: true, ..Default::default() };
+
+        for (replacement, expected) in
+            [("", "abc"), (",", "a,b,c"), ("$0", "a\r\nb\r\nc"), (r"\n\n", "a\r\n\r\nb\r\n\r\nc")]
+        {
+            let mut buf = prep_buffer("a\r\nb\r\nc");
+            buf.set_crlf(true);
+
+            let before = buffer_state(&buf);
+            buf.find_and_replace_all(r"\n", options, replacement.as_bytes()).unwrap();
+            assert_round_trip(&mut buf, &before, expected);
+        }
+
+        let mut buf = prep_buffer("a\r\nb\r\nc");
+        for expected in [(1, 3), (4, 6), (1, 3)] {
+            buf.find_and_select(r"\n", options).unwrap();
+            let (beg, end) = buf.selection_range().unwrap();
+            assert_eq!((beg.offset, end.offset), expected);
+        }
     }
 }
