@@ -1,0 +1,49 @@
+@charset "utf-8";
+@import url("theme.css") screen;
+@import url(https://example.com/a;b.css);
+
+/* A comment { color: red; }
+   on two lines */
+:root {
+    --accent: #0078d4;
+    --gap: calc(1rem + 2px); /* trailing comment */
+}
+
+body, h1 > .title, #main::before { margin: 0 auto; }
+
+a:hover,
+a:focus-visible,
+input[type="text"]:not(:disabled) {
+    color: var(--accent);
+    background: rgb(0 0 0 / 50%) url(data:image/png;base64,iVBORw0KGgo=) no-repeat;
+    content: "\"quoted\" { ; }";
+    margin: -0.5em .25em +1e3px 0 !important;
+    transition: color 0.2s ease-in-out,
+                opacity 200ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+@font-face {
+    font-family: 'Open Sans';
+    unicode-range: U+0025-00FF, u+4??;
+}
+
+@media (min-width: 600px) and (max-width: 1200.5px),
+       print {
+    li:nth-child(2n + 1) a:hover { color: #FFF }
+    .sm\:flex { display: flex; }
+}
+
+@keyframes fade {
+    from { opacity: 0; }
+    50% { opacity: .5; }
+    to { opacity: 1; }
+}
+
+.card {
+    padding: 1em;
+    &:hover { color: rebeccapurple; }
+    a:hover { color: blue; }
+    -webkit-line-clamp: 3;
+}
+
+a:hover{color:red;font-family:Arial,sans-serif}.b{margin:0}@media print{a:hover{color:#000}}

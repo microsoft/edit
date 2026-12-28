@@ -1,0 +1,90 @@
+#[display_name = "CSS"]
+#[path = "**/*.css"]
+pub fn css() {
+    until /$/ {
+        yield other;
+
+        if /\s+/ {
+        } else if /\/\*/ {
+            css_comment();
+        } else if /@[\w-]+/ {
+            yield keyword.control;
+            css_value();
+        } else if /([\w-]+)\s*:\s/ {
+            yield $1 as variable;
+            css_value();
+        } else if /([^{};]*)\{/ {
+            // Without a space after the colon it may be a selector (a:hover), if it is followed by a {.
+            yield $1 as method;
+        } else if /[\w-]+:[^\s{};,][^{};,]*,[^{};]*$/ {
+            // Same, but for a list of selectors that continues on the next line.
+            yield method;
+        } else if /([\w-]+)\s*:/ {
+            yield $1 as variable;
+            css_value();
+        } else {
+            // A selector that continues on the next line. Going through the rest of the line
+            // here avoids searching it for a { over and over again.
+            until /(?:[{};]|$)/ {
+                if /\/\*/ {
+                    css_comment();
+                } else if /(?:[^{};\/]+|\/)/ {
+                    yield method;
+                }
+            }
+        }
+
+        yield other;
+    }
+}
+
+// The value of a property, or whatever follows the name of an @rule. Both may span multiple lines.
+fn css_value() {
+    until /[{};]/ {
+        yield other;
+        await input;
+
+        if /\/\*/ {
+            css_comment();
+        } else if /"/ {
+            double_quote_string();
+        } else if /'/ {
+            single_quote_string();
+        } else if /((?i:url))\(\s*/ {
+            yield $1 as method;
+            yield other;
+            // Unquoted URLs may contain any of the above, e.g. url(data:image/png;base64,...).
+            if /[^"')][^)]*/ {
+                yield string;
+            }
+        } else if /#[\da-fA-F]+\>/ {
+            yield constant.numeric;
+        } else if /[+-]?(?:\d+\.?\d*|\.\d+)(?i:e[+-]?\d+)?(?:%|\w+)?/ {
+            yield constant.numeric;
+        } else if /!\s*(?i:important)\>/ {
+            yield keyword.other;
+        } else if /([\w-]+)\(/ {
+            yield $1 as method;
+        } else if /([\w-]+)\s*:/ {
+            // Media features, e.g. (min-width: 600px).
+            yield $1 as variable;
+        } else if /--[\w-]+/ {
+            yield variable;
+        } else if /[\w-]+/ {
+            // Gobble word chars to align the next iteration on a word boundary.
+        }
+
+        yield other;
+    }
+}
+
+fn css_comment() {
+    loop {
+        yield comment;
+        await input;
+        if /\*\// {
+            yield comment;
+            break;
+        }
+    }
+}
