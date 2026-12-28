@@ -362,6 +362,7 @@ impl<'doc> MeasurementConfig<'doc> {
                 let mut props_next_cluster = ucd_start_of_text_properties();
                 let mut offset_lookahead = offset;
                 let mut visual_pos_x_lookahead = visual_pos_x;
+                let mut column_lookahead = column;
 
                 loop {
                     let props_current_cluster = props_next_cluster;
@@ -426,7 +427,7 @@ impl<'doc> MeasurementConfig<'doc> {
                         // SAFETY: `self.tab_size` is clamped to >= 1 in `with_tab_size`.
                         // This assert ensures that Rust doesn't insert panicking null checks.
                         unsafe { std::hint::assert_unchecked(self.tab_size >= 1) };
-                        width = self.tab_size - (column % self.tab_size);
+                        width = self.tab_size - (column_lookahead % self.tab_size);
                     }
 
                     // Hard wrap: Both the logical and visual position advance by one line.
@@ -435,6 +436,7 @@ impl<'doc> MeasurementConfig<'doc> {
                     }
 
                     visual_pos_x_lookahead += width;
+                    column_lookahead += width;
 
                     if visual_pos_x_lookahead > self.word_wrap_column {
                         visual_pos_x -= wrap_opp_visual_pos_x;
@@ -696,6 +698,21 @@ mod test {
             .goto_visual(Point { x: 4, y: 0 });
         assert_eq!(cursor.logical_pos, Point { x: 2, y: 0 });
         assert_eq!(cursor.visual_pos, Point { x: 2, y: 0 });
+    }
+
+    #[test]
+    fn test_measure_forward_word_wrap_lookahead_tab() {
+        // The tab spans columns 7..8, so "bar\t" still fits on the first line.
+        let text = "foo bar\tx";
+        let bytes = text.as_bytes();
+
+        for x in 0..=8 {
+            let cursor = MeasurementConfig::new(&bytes)
+                .with_tab_size(4)
+                .with_word_wrap_column(8)
+                .goto_logical(Point { x, y: 0 });
+            assert_eq!(cursor.visual_pos, Point { x, y: 0 });
+        }
     }
 
     #[test]
