@@ -1007,10 +1007,11 @@ impl TextBuffer {
     /// Writes the text buffer contents to a file, handling BOM and encoding.
     pub fn write_file(&mut self, file: &mut File) -> IoResult<()> {
         let utf8 = self.encoding.starts_with("UTF-8");
-        let bom = self.encoding == "UTF-8 BOM"
-            || self.encoding.starts_with("UTF-16")
-            || self.encoding.starts_with("UTF-32")
-            || self.encoding == "GB18030";
+        // ICU already writes a BOM for "UTF-16", "UTF-32", and the ",version=" variants.
+        let bom = matches!(
+            self.encoding,
+            "UTF-8 BOM" | "UTF-16LE" | "UTF-16BE" | "UTF-32LE" | "UTF-32BE" | "GB18030"
+        );
 
         let scratch = scratch_arena(None);
         let converter = if !utf8 {
@@ -4351,6 +4352,22 @@ mod tests {
         buf.redo();
         assert!(!buf.is_crlf());
         assert_eq!(buffer_write_file_bytes(&mut buf), b"a\nb\n");
+    }
+
+    // A missing BOM would break the encoding detection, while a second one would end up in the text.
+    #[test]
+    fn test_write_file_single_bom() {
+        for encoding in ["UTF-16", "UTF-16LE", "UTF-16BE", "UTF-32", "UTF-32LE", "UTF-32BE"] {
+            let mut buf = prep_buffer("a");
+            buf.set_encoding(encoding);
+
+            let mut file = memfd().unwrap();
+            assert!(buf.write_file(&mut file).is_ok());
+            file.seek(SeekFrom::Start(0)).unwrap();
+
+            assert!(buf.read_file(&mut file, None).is_ok());
+            assert_eq!(buffer_stored_bytes(&buf), b"a", "{encoding}");
+        }
     }
 
     #[test]
