@@ -1858,14 +1858,14 @@ impl<'a> Context<'a, '_> {
     }
 
     /// Ends the current modal window block.
-    /// Returns true if the user pressed Escape (a request to close).
+    /// Returns true if the user pressed Escape or Ctrl+Q (a request to close).
     pub fn modal_end(&mut self) -> bool {
         self.block_end();
 
         // Consume the input unconditionally, so that the root (the "main window")
         // doesn't accidentally receive any input via `consume_shortcut()`.
         if self.contains_focus() {
-            let exit = !self.input_consumed && self.input_keyboard == Some(vk::ESCAPE);
+            let exit = self.consume_shortcut(vk::ESCAPE) || self.consume_shortcut(kbmod::CTRL | vk::Q);
             self.set_input_consumed_unchecked();
             exit
         } else {
