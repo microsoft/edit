@@ -2801,7 +2801,11 @@ impl TextBuffer {
 
         // If there's no selection, we move the line the cursor is on instead.
         let [beg, end] = match self.selection {
-            Some(s) => minmax(s.beg.y, s.end.y),
+            Some(s) => {
+                let [first, last] = minmax(s.beg, s.end);
+                // Just like in VS Code, if the selection ends at a line start, it is not included.
+                [first.y, if last.x == 0 && last.y > first.y { last.y - 1 } else { last.y }]
+            }
             None => [cursor.logical_pos.y, cursor.logical_pos.y],
         };
 
@@ -4192,6 +4196,30 @@ mod tests {
 
             let before = buffer_state(&buf);
             buf.move_selected_lines(direction);
+            assert_round_trip(&mut buf, &before, expected);
+        }
+
+        // A selection that ends at a line start doesn't include that line.
+        for (beg, end, direction, expected) in [
+            (1, 2, MoveLineDirection::Up, "bb\naa\ncc\ndd\n"),
+            (1, 2, MoveLineDirection::Down, "aa\ncc\nbb\ndd\n"),
+            (2, 1, MoveLineDirection::Down, "aa\ncc\nbb\ndd\n"),
+            (1, 3, MoveLineDirection::Down, "aa\ndd\nbb\ncc\n"),
+            (3, 4, MoveLineDirection::Up, "aa\nbb\ndd\ncc\n"),
+        ] {
+            let mut buf = prep_buffer("aa\nbb\ncc\ndd\n");
+            buf.cursor_move_to_logical(Point { x: 0, y: beg });
+            buf.selection_update_logical(Point { x: 0, y: end });
+
+            let before = buffer_state(&buf);
+            buf.move_selected_lines(direction);
+
+            // The selection moves together with the lines.
+            let delta = if direction == MoveLineDirection::Up { -1 } else { 1 };
+            let selection = buf.selection.unwrap();
+            assert_eq!(selection.beg, Point { x: 0, y: beg + delta });
+            assert_eq!(selection.end, Point { x: 0, y: end + delta });
+
             assert_round_trip(&mut buf, &before, expected);
         }
 
