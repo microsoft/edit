@@ -137,7 +137,6 @@ pub struct Converter<'pivot> {
     pivot_buffer: &'pivot mut [MaybeUninit<u16>],
     pivot_source: *mut u16,
     pivot_target: *mut u16,
-    reset: bool,
 }
 
 impl Drop for Converter<'_> {
@@ -182,9 +181,9 @@ impl<'pivot> Converter<'pivot> {
         }
 
         let pivot_source = pivot_buffer.as_mut_ptr().cast::<u16>();
-        let pivot_target = unsafe { pivot_source.add(pivot_buffer.len()) };
+        let pivot_target = pivot_source;
 
-        Ok(Self { source, target, pivot_buffer, pivot_source, pivot_target, reset: true })
+        Ok(Self { source, target, pivot_buffer, pivot_source, pivot_target })
     }
 
     fn append_nul<'a>(arena: &'a Arena, input: &str) -> BString<'a> {
@@ -210,6 +209,16 @@ impl<'pivot> Converter<'pivot> {
         input: &[u8],
         output: &mut [MaybeUninit<u8>],
     ) -> Result<(usize, usize)> {
+        let (input_advance, output_advance, _) = self.convert_with_overflow(input, output)?;
+        Ok((input_advance, output_advance))
+    }
+
+    /// Converts one chunk and reports whether the target buffer overflowed.
+    pub(crate) fn convert_with_overflow(
+        &mut self,
+        input: &[u8],
+        output: &mut [MaybeUninit<u8>],
+    ) -> Result<(usize, usize, bool)> {
         let f = assume_loaded();
 
         let input_beg = input.as_ptr();
@@ -238,20 +247,20 @@ impl<'pivot> Converter<'pivot> {
                 /* pivot_source */ &mut self.pivot_source,
                 /* pivot_target */ &mut self.pivot_target,
                 /* pivot_limit  */ pivot_end,
-                /* reset        */ self.reset,
+                /* reset        */ false,
                 /* flush        */ flush,
                 /* status       */ &mut status,
             );
         }
 
-        self.reset = false;
-        if status.is_failure() && status != icu_ffi::U_BUFFER_OVERFLOW_ERROR {
+        let overflow = status == icu_ffi::U_BUFFER_OVERFLOW_ERROR;
+        if status.is_failure() && !overflow {
             return Err(status.as_error());
         }
 
         let input_advance = unsafe { input_ptr.offset_from(input_beg) as usize };
         let output_advance = unsafe { output_ptr.offset_from(output_beg) as usize };
-        Ok((input_advance, output_advance))
+        Ok((input_advance, output_advance, overflow))
     }
 }
 
