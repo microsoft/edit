@@ -2338,16 +2338,14 @@ impl TextBuffer {
             return;
         }
 
+        // A line copy goes above the current line, unless it replaces a selection.
+        let line_copy = clipboard.is_line_copy() && !self.has_selection();
         let pos = self.cursor_logical_pos();
-        let at = if clipboard.is_line_copy() {
-            self.goto_line_start(self.cursor, pos.y)
-        } else {
-            self.cursor
-        };
+        let at = if line_copy { self.goto_line_start(self.cursor, pos.y) } else { self.cursor };
 
         self.write(data, at, true);
 
-        if clipboard.is_line_copy() {
+        if line_copy {
             self.cursor_move_to_logical(Point { x: pos.x, y: pos.y + 1 });
         }
     }
@@ -3954,6 +3952,35 @@ mod tests {
 
         buf.paste(&clipboard, false);
         assert_round_trip(&mut buf, &initial, "line\ntaxil");
+    }
+
+    // A line paste over a selection must leave the cursor right after the pasted text.
+    #[test]
+    fn test_line_paste_over_selection() {
+        let mut clipboard = Clipboard::default();
+        clipboard.write(b"line\n".to_vec());
+        clipboard.write_was_line_copy(true);
+
+        for (beg, end, expected, cursor) in [
+            // No selection: The line is inserted above and the cursor stays in place.
+            (5, 5, "one\nline\ntwo\nthree\n", 10),
+            // Within a line, an entire line, and multiple lines.
+            (5, 6, "one\ntline\no\nthree\n", 10),
+            (4, 8, "one\nline\nthree\n", 9),
+            (1, 9, "oline\nhree\n", 6),
+        ] {
+            // The direction of the selection must not matter.
+            for (anchor, head) in [(beg, end), (end, beg)] {
+                let mut buf = prep_buffer("one\ntwo\nthree\n");
+                buf.cursor_move_to_offset(anchor);
+                buf.selection_update_offset(head);
+                let before = buffer_state(&buf);
+
+                buf.paste(&clipboard, false);
+                assert_eq!(buf.cursor_offset(), cursor, "{anchor}..{head}");
+                assert_round_trip(&mut buf, &before, expected);
+            }
+        }
     }
 
     // Crossing from 9 to 10 logical lines widens the line-number margin and changes the available wrap width.
