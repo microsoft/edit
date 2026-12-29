@@ -3268,6 +3268,8 @@ impl TextBuffer {
         let buffer_generation = self.buffer.generation();
         let mut entry_buffer_generation = None;
         let mut damage_start = CoordType::MAX;
+        let mut prev_cursor_pos = self.cursor.logical_pos;
+        let mut target_cursor_pos = None;
 
         loop {
             // Transfer the last entry from the undo stack to the redo stack or vice versa.
@@ -3335,12 +3337,13 @@ impl TextBuffer {
                     self.buffer.set_generation(entry.generation_before);
                     entry.generation_before = buffer_generation;
 
-                    // Restore the previous cursor.
-                    let cursor_before =
-                        self.cursor_move_to_logical_internal(safe_cursor, entry.cursor_before);
-                    entry.cursor_before = self.cursor.logical_pos;
+                    // Defer restoring the cursor until after the group finishes to avoid
+                    // O(N^2) seeking back and forth across the document on grouped edits.
+                    let next_cursor_pos = mem::replace(&mut entry.cursor_before, prev_cursor_pos);
+                    prev_cursor_pos = next_cursor_pos;
+                    target_cursor_pos = Some(next_cursor_pos);
                     // Can't use `set_cursor_internal` here, because we haven't updated the line stats yet.
-                    self.cursor = cursor_before;
+                    self.cursor = safe_cursor;
 
                     true
                 }
@@ -3362,6 +3365,10 @@ impl TextBuffer {
             if text_changed {
                 self.edit_layout_finish();
             }
+        }
+
+        if let Some(pos) = target_cursor_pos {
+            self.cursor = self.cursor_move_to_logical_internal(self.cursor, pos);
         }
 
         if damage_start == CoordType::MAX {
@@ -4161,6 +4168,28 @@ mod tests {
     }
 
     // Multiline indentation must undo atomically, preserving selection direction and excluding its final line-start endpoint.
+    #[test]
+    fn test_undo_redo_replace_all_many_lines_with_and_without_wrap() {
+        let mut text = String::new();
+        let mut expected = String::new();
+        for i in 0..300 {
+            text.push_str(&format!("line {i}: foo_item value_{i}\n"));
+            expected.push_str(&format!("line {i}: bar_element_long value_{i}\n"));
+        }
+
+        for wrap in [false, true] {
+            let mut buf = prep_buffer(&text);
+            if wrap {
+                buf.set_word_wrap(true);
+                buf.set_width(24);
+            }
+            buf.cursor_move_to_logical(Point { x: 5, y: 10 });
+            let before = buffer_state(&buf);
+            buf.find_and_replace_all("foo_item", Default::default(), b"bar_element_long").unwrap();
+            assert_round_trip(&mut buf, &before, &expected);
+        }
+    }
+
     #[test]
     fn test_undo_redo_indentation() {
         for (initial, direction, beg, end, expected) in
