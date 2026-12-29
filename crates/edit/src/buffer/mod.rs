@@ -1274,7 +1274,7 @@ impl TextBuffer {
 
         self.edit_begin_grouping();
         let result = loop {
-            let range = match self.find_select_next(&mut search, offset, false) {
+            let (range, beg, end) = match self.find_select_next(&mut search, offset, false) {
                 Ok(Some(range)) => range,
                 Ok(None) => break Ok(()),
                 Err(err) => break Err(err),
@@ -1283,11 +1283,17 @@ impl TextBuffer {
                 self.find_fill_replacement(&mut search, replacement, &parsed_replacements);
 
             self.undo_barrier();
-            self.write_raw(&replacement);
+            // Reuse the match cursors instead of re-measuring the line from its start. That only works if
+            // they sit exactly on the match (it may begin or end inside a grapheme cluster).
+            if self.word_wrap_column <= 0 && beg.offset == range.start && end.offset == range.end {
+                self.write_range(&replacement, beg, end, true);
+            } else {
+                self.write_raw(&replacement);
+            }
             self.undo_barrier();
 
-            // The `active_edit_off` points to the end of the last edit made by `write_raw()`.
-            // This differs from the self.cursor.offset, if `write_raw()` did an `insert_final_newline`.
+            // The `active_edit_off` points to the end of the last edit made by `write_range()`.
+            // This differs from the self.cursor.offset, if `write_range()` did an `insert_final_newline`.
             offset = self.active_edit_off;
 
             // Avoid infinite loops when hitting zero-length matches
@@ -1380,7 +1386,7 @@ impl TextBuffer {
         search: &mut ActiveSearch,
         offset: usize,
         wrap: bool,
-    ) -> icu::Result<Option<Range<usize>>> {
+    ) -> icu::Result<Option<(Range<usize>, Cursor, Cursor)>> {
         if search.buffer_generation != self.buffer.generation() {
             unsafe { search.regex.set_text(&mut search.text, offset) };
             search.buffer_generation = self.buffer.generation();
@@ -1401,12 +1407,14 @@ impl TextBuffer {
             hit = search.regex.next()?;
         }
 
+        let mut hit_cursors = None;
         search.selection_generation = if let Some(range) = &hit {
             // Now the search offset is no more at the start of the buffer.
             search.next_search_offset = range.end;
 
             let beg = self.cursor_move_to_offset_internal(self.cursor, range.start);
             let end = self.cursor_move_to_offset_internal(beg, range.end);
+            hit_cursors = Some((range.clone(), beg, end));
 
             unsafe { self.set_cursor(end) };
             self.make_cursor_visible();
@@ -1421,7 +1429,7 @@ impl TextBuffer {
             self.set_selection(None)
         };
 
-        Ok(hit)
+        Ok(hit_cursors)
     }
 
     fn find_parse_replacement<'a>(
@@ -2367,7 +2375,11 @@ impl TextBuffer {
     fn write(&mut self, text: &[u8], at: Cursor, raw: bool) {
         // If we have an active selection, writing an empty `text`
         // will still delete the selection. As such, we check this first.
-        let (mut beg, mut end) = self.selection_range_internal(false).unwrap_or((at, at));
+        let (beg, end) = self.selection_range_internal(false).unwrap_or((at, at));
+        self.write_range(text, beg, end, raw);
+    }
+
+    fn write_range(&mut self, text: &[u8], mut beg: Cursor, mut end: Cursor, raw: bool) {
         if text.is_empty() && beg.offset == end.offset {
             return;
         }
@@ -4428,5 +4440,40 @@ mod tests {
         .unwrap();
 
         assert_eq!(buffer_stored_bytes(&buf), b"ax\nbx\nx\n");
+    }
+
+    #[test]
+    fn test_replace_all_match_inside_grapheme() {
+        for (text, pattern, replacement, expected) in [
+            ("x\u{301}x\u{301}", "\u{301}", "\u{302}", "x\u{301}\u{302}x\u{301}\u{302}"),
+            ("a\r\n\r\nb", "\n", " ", "a\r\n \r\n b"),
+        ] {
+            let mut buf = prep_buffer(text);
+            buf.find_and_replace_all(pattern, Default::default(), replacement.as_bytes()).unwrap();
+            assert_eq!(buffer_stored_bytes(&buf), expected.as_bytes(), "{pattern:?}");
+        }
+    }
+
+    #[test]
+    fn test_replace_all_long_single_line() {
+        let mut text = String::new();
+        let mut expected = String::new();
+        for i in 0..200 {
+            text.push_str(&format!("k{i}=foo_bar;"));
+            expected.push_str(&format!("k{i}=baz_qux_long;"));
+        }
+
+        let mut buf = prep_buffer(&text);
+        let before = buffer_state(&buf);
+        buf.find_and_replace_all("foo_bar", Default::default(), b"baz_qux_long").unwrap();
+        assert_round_trip(&mut buf, &before, &expected);
+
+        // With word-wrap enabled, visual line counts must remain exact across replace-all/undo/redo.
+        let mut wrap_buf = prep_buffer(&text);
+        wrap_buf.set_word_wrap(true);
+        wrap_buf.set_width(40);
+        let wrap_before = buffer_state(&wrap_buf);
+        wrap_buf.find_and_replace_all("foo_bar", Default::default(), b"baz_qux_long").unwrap();
+        assert_round_trip(&mut wrap_buf, &wrap_before, &expected);
     }
 }
