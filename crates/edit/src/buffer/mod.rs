@@ -3438,11 +3438,6 @@ impl<'a> BufWriter<'a> {
         Self { file, buf, len: 0 }
     }
 
-    /// Returns `true` if the buffer is empty.
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
     /// Returns the remainder of the buffer.
     fn spare(&mut self) -> &mut [MaybeUninit<u8>] {
         &mut self.buf[self.len..]
@@ -3532,7 +3527,7 @@ impl<'a> EncodingWriter<'a> {
     #[cold]
     fn write_converted(&mut self, mut data: &[u8]) -> IoResult<()> {
         while !data.is_empty() {
-            data = self.convert_chunk(data)?;
+            (data, _) = self.convert_chunk(data)?;
         }
         Ok(())
     }
@@ -3540,26 +3535,24 @@ impl<'a> EncodingWriter<'a> {
     #[cold]
     fn flush_converted(&mut self) -> IoResult<()> {
         loop {
-            // TODO: This does an extra iteration, which we could avoid if we knew
-            // whether `ucnv_convertEx` returned `U_BUFFER_OVERFLOW_ERROR` or not.
-            _ = self.convert_chunk(&[])?;
-            if self.writer.is_empty() {
-                break;
-            }
+            let (_, overflow) = self.convert_chunk(&[])?;
             self.writer.flush()?;
+            if !overflow {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
-    fn convert_chunk<'d>(&mut self, data: &'d [u8]) -> IoResult<&'d [u8]> {
+    fn convert_chunk<'d>(&mut self, data: &'d [u8]) -> IoResult<(&'d [u8], bool)> {
         if self.writer.spare_capacity() < BUF_WRITER_CAP / 8 {
             self.writer.flush()?;
         }
 
         let c = unsafe { self.converter.as_mut().unwrap_unchecked() };
-        let (in_advance, out_advance) = c.convert(data, self.writer.spare())?;
+        let (in_advance, out_advance, overflow) =
+            c.convert_with_overflow(data, self.writer.spare())?;
         self.writer.advance(out_advance);
-        Ok(&data[in_advance..])
+        Ok((&data[in_advance..], overflow))
     }
 }
 
@@ -4351,6 +4344,30 @@ mod tests {
         buf.redo();
         assert!(!buf.is_crlf());
         assert_eq!(buffer_write_file_bytes(&mut buf), b"a\nb\n");
+    }
+
+    #[test]
+    fn test_save_iso_2022_kr() {
+        let mut buf = prep_buffer("가");
+        buf.set_encoding("ISO-2022-KR");
+        let (reader, writer) = std::io::pipe().unwrap();
+        #[cfg(unix)]
+        let mut file = File::from(std::os::fd::OwnedFd::from(writer));
+        #[cfg(windows)]
+        let mut file = File::from(std::os::windows::io::OwnedHandle::from(writer));
+
+        // Stop reading after the first extra byte so a repeated flush cannot hang the test.
+        let read = std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            reader.take(9).read_to_end(&mut bytes).unwrap();
+            bytes
+        });
+        let result = buf.write_file(&mut file);
+        drop(file);
+
+        let bytes = read.join().unwrap();
+        assert_eq!(bytes, b"\x1b$)C\x0e0!\x0f");
+        result.unwrap();
     }
 
     #[test]
