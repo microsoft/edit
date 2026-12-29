@@ -4371,6 +4371,39 @@ mod tests {
     }
 
     #[test]
+    fn test_save_utf16_overflow_during_final_flush() {
+        // The text fits into the pivot buffer, but as UTF-16 it fills the output buffer twice.
+        // The BOM comes on top of that, so the first conversion in the final flush overflows.
+        let text: Vec<u8> = (b'a'..=b'z').cycle().take(BUF_WRITER_CAP).collect();
+        let mut buf = prep_buffer(&text);
+        buf.set_encoding("UTF-16LE");
+
+        let mut expected = b"\xFF\xFE".to_vec();
+        expected.extend(text.iter().flat_map(|&c| [c, 0]));
+
+        let bytes = buffer_write_file_bytes(&mut buf);
+        assert_eq!(bytes.len(), expected.len());
+        assert!(bytes == expected);
+    }
+
+    #[test]
+    fn test_read_shift_jis_split_across_chunks() {
+        // `read_file` reads 4KiB at a time, so "あ" (82 A0) is split after its first byte.
+        let mut bytes = vec![b'a'; 4 * KIBI - 1];
+        bytes.extend_from_slice(b"\x82\xA0b");
+
+        let mut file = memfd().unwrap();
+        file.write_all(&bytes).unwrap();
+        file.seek(SeekFrom::Start(0)).unwrap();
+
+        let mut buf = TextBuffer::new(false).unwrap();
+        buf.read_file(&mut file, Some("Shift_JIS")).unwrap();
+
+        let expected = "a".repeat(4 * KIBI - 1) + "あb";
+        assert_eq!(String::from_utf8(buffer_stored_bytes(&buf)).unwrap(), expected);
+    }
+
+    #[test]
     fn test_replace_all_at_end_of_text() {
         for (final_newline, expected) in [(false, "FooFoo FooFoo"), (true, "FooFoo FooFoo\n")] {
             let mut buf = prep_buffer("foo foo");
