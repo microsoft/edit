@@ -90,3 +90,13 @@ greet :: proc(name: string) -> string {
     return fmt.tprintf("hello %s", name)
 }
 ```
+
+```haskell
+module Main where
+
+main :: IO ()
+main = do
+    putStrLn "Hello, world"
+    let xs = [1, 2, 3]
+    print (map (+ 1) xs)
+```
