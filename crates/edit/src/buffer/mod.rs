@@ -792,8 +792,13 @@ impl TextBuffer {
                     let space_indentation =
                         chunk[offset..].iter().take(9).take_while(|&&c| c == b' ').count();
 
+                    // Block comment lines (" * text") are 1 space deeper than the code around them.
+                    // Even depths still count, because those may be nested Markdown lists.
+                    let is_block_comment = space_indentation % 2 == 1
+                        && chunk.get(offset + space_indentation) == Some(&b'*');
+
                     // We'll also reject lines starting with 1 space, because that's too fickle as a heuristic.
-                    if (2..=8).contains(&space_indentation) {
+                    if (2..=8).contains(&space_indentation) && !is_block_comment {
                         space_indentations += 1;
 
                         // If we encounter an indentation depth of 6, it may either be a 6-space indentation,
@@ -802,10 +807,10 @@ impl TextBuffer {
                         //   2 -> 2
                         //   3 -> 3
                         //   4 -> 4 2
-                        //   5 -> 5
+                        //   5 -> 5 2
                         //   6 -> 6 3 2
-                        //   7 -> 7
-                        //   8 -> 8 4 2
+                        //   7 -> 7 2
+                        //   8 -> 8 4
                         space_indentation_sizes[space_indentation - 2] += 1;
                         if space_indentation & 4 != 0 {
                             space_indentation_sizes[0] += 1;
@@ -3676,6 +3681,25 @@ mod tests {
         }
 
         innert(buf, before, expected.as_ref());
+    }
+
+    #[test]
+    fn test_detect_space_indentation() {
+        for (text, expected) in [
+            // The block comment lines are indented by 5 spaces.
+            ("{\n    /**\n     * a\n     * b\n     */\n    c\n        d\n}\n", 4),
+            ("{\n  {\n    /**\n     * a\n     * b\n     * c\n     */\n    d\n  }\n}\n", 2),
+            // Nested Markdown lists also start with a "*", but count as indentation.
+            ("* a\n  * b\n  * c\n    * d\n", 2),
+        ] {
+            let mut file = memfd().unwrap();
+            file.write_all(text.as_bytes()).unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+
+            let mut buf = TextBuffer::new(false).unwrap();
+            buf.read_file(&mut file, None).unwrap();
+            assert_eq!(buf.tab_size(), expected, "{text:?}");
+        }
     }
 
     fn prep_auto_indent(text: &str) -> TextBuffer {
