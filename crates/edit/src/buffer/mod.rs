@@ -1324,11 +1324,16 @@ impl TextBuffer {
             return Err(icu::ILLEGAL_ARGUMENT_ERROR);
         }
 
+        // `\b` only matches next to a word character. Patterns like "C++" or "#include" have
+        // a symbol at the edge and so there it's enough that the match doesn't split a word.
+        const WORD_BEG: &str = r"(?:\b|(?!\w))";
+        const WORD_END: &str = r"(?:\b|(?<!\w))";
+
         let sanitized_pattern = if options.whole_word && options.use_regex {
-            Cow::Owned(format!(r"\b(?:{pattern})\b"))
+            Cow::Owned(format!("{WORD_BEG}(?:{pattern}){WORD_END}"))
         } else if options.whole_word {
-            let mut p = String::with_capacity(pattern.len() + 16);
-            p.push_str(r"\b");
+            let mut p = String::with_capacity(pattern.len() + 32);
+            p.push_str(WORD_BEG);
 
             // Escape regex special characters.
             let b = unsafe { p.as_mut_vec() };
@@ -1343,7 +1348,7 @@ impl TextBuffer {
                 }
             }
 
-            p.push_str(r"\b");
+            p.push_str(WORD_END);
             Cow::Owned(p)
         } else {
             Cow::Borrowed(pattern)
@@ -4381,6 +4386,30 @@ mod tests {
             buf.find_and_select("foo", Default::default()).unwrap();
             let (beg, end) = buf.selection_range().unwrap();
             assert_eq!((beg.offset, end.offset), expected);
+        }
+    }
+
+    // A whole word may start or end with symbols, where `\b` alone would never match.
+    #[test]
+    fn test_find_whole_word() {
+        for (pattern, regex, text, expected) in [
+            ("foo", "foo", "foo food _foo foo", "X food _foo X"),
+            ("C++", r"C\+\+", "C++ xC++ (C++)", "X xC++ (X)"),
+            ("#include", "#include", "#include #includes", "X #includes"),
+            (".gitignore", r"\.gitignore", "a/.gitignore .gitignored", "a/X .gitignored"),
+            ("--", "--", "a -- b", "a X b"),
+            ("\u{fc}ber+", r"\x{fc}ber\+", "\u{fc}ber+ x\u{fc}ber+", "X x\u{fc}ber+"),
+        ] {
+            for (pattern, use_regex) in [(pattern, false), (regex, true)] {
+                let mut buf = prep_buffer(text);
+                let options = SearchOptions { whole_word: true, use_regex, ..Default::default() };
+                buf.find_and_replace_all(pattern, options, b"X").unwrap();
+                assert_eq!(
+                    String::from_utf8(buffer_stored_bytes(&buf)).unwrap(),
+                    expected,
+                    "pattern: {pattern:?}, use_regex: {use_regex}"
+                );
+            }
         }
     }
 
