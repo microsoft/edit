@@ -1,0 +1,81 @@
+#[display_name = "Kotlin"]
+#[path = "**/*.kt"]
+#[path = "**/*.kts"]
+pub fn kotlin() {
+    until /$/ {
+        yield other;
+
+        if /\/\/.*/ {
+            yield comment;
+        } else if /\/\*/ {
+            kotlin_block_comment();
+        } else if /\$*"""/ {
+            loop {
+                yield string;
+                // Any extra quotes before the closing """ are part of the string.
+                if /""""*/ {
+                    yield string;
+                    break;
+                }
+                await input;
+            }
+        } else if /'/ {
+            single_quote_string();
+        } else if /\$*"/ {
+            double_quote_string();
+        } else if /@(?:\w+:)?[\w.]+/ {
+            yield storage.annotation;
+        } else if /(?:break|catch|continue|do|else|finally|for|if|return|throw|try|when|while)\>/ {
+            yield keyword.control;
+            if /@\w+/ {
+                // Label, not an annotation: return@forEach
+            }
+        } else if /(?:abstract|as|by|class|companion|constructor|const|crossinline|external|final|fun|import|infix|inline|interface|internal|in|is|lateinit|noinline|object|operator|override|package|private|protected|public|reified|sealed|super|suspend|tailrec|this|typealias|val|vararg|var|where)\>/ {
+            // NOTE: If a keyword is the prefix of another, the longer one must come first (e.g. "interface" before "in").
+            yield keyword.other;
+            if /@\w+/ {
+                // Label, not an annotation: this@Outer
+            }
+        } else if /(?:actual|annotation|data|enum|expect|inner|open|value)\s+(?:abstract|annotation|class|data|enum|fun|inline|inner|interface|internal|lateinit|object|operator|override|private|protected|public|sealed|suspend|value|val|var)\>/ {
+            // These are also common variable names, so they only count as keywords in front of another one.
+            yield keyword.other;
+        } else if /(init)\s*\{/ {
+            yield $1 as keyword.other;
+        } else if /[<,]\s*(out)\s+/ {
+            yield $1 as keyword.other;
+        } else if /(?:true|false|null)\>/ {
+            yield constant.language;
+        } else if /(?:Any|Array|Nothing|String|Unit|(?:Boolean|Byte|Char|Double|Float|Int|Long|Short|UByte|UInt|ULong|UShort)(?:Array)?)\>/ {
+            yield storage.type;
+        } else if /\.\./ {
+            // Range operator. Gobbled so that the ".10" in "1..10" isn't treated as a number.
+        } else if /(?i:-?(?:0x[\da-f_]+u?l?|0b[01_]+u?l?|(?:\d[\d_]*(?:\.\d[\d_]*)?|\.\d[\d_]*)(?:e[+-]?\d[\d_]*)?(?:f|u?l?)))\>/ {
+            yield constant.numeric;
+        } else if /(\w+)\s*\(/ {
+            yield $1 as method;
+        } else if /\.([a-z]\w*)\s*\{/ {
+            // Call with a trailing lambda: list.forEach { ... }
+            yield $1 as method;
+        } else if /`[^`]*`/ {
+            // Quoted identifier. May contain spaces and keywords.
+        } else if /\w+/ {
+            // Gobble word chars to align the next iteration on a word boundary.
+        }
+
+        yield other;
+    }
+}
+
+// Unlike in Java, block comments can be nested. Each nesting level is one call.
+fn kotlin_block_comment() {
+    loop {
+        yield comment;
+        if /\*\// {
+            yield comment;
+            break;
+        } else if /\/\*/ {
+            kotlin_block_comment();
+        }
+        await input;
+    }
+}
