@@ -1,0 +1,67 @@
+#[display_name = "Haskell"]
+#[path = "**/*.hs"]
+pub fn haskell() {
+    until /$/ {
+        yield other;
+
+        // Pragmas come first: {-# LANGUAGE ... #-} may span multiple lines.
+        if /\{-#/ {
+            loop {
+                yield comment;
+                await input;
+                if /#-\}/ {
+                    yield comment;
+                    break;
+                }
+            }
+        } else if /--[^-!#$%&*+\/<=>?@^|~:].*/ {
+            // Haskell lexes `--` as a comment only when the dashes don't form part of
+            // an operator, i.e. `--` followed by a symbol character is a varsym.
+            yield comment;
+        } else if /\{-/ {
+            // Haskell block comments nest, but LSH can't count, so we stop at the first -}.
+            loop {
+                yield comment;
+                await input;
+                if /-\}/ {
+                    yield comment;
+                    break;
+                }
+            }
+        } else if /"/ {
+            // Escapes plus a trailing `\` continuation (gap), which may span lines.
+            until /$/ {
+                if /\\/ {
+                    if /$/ { yield string; await input; }
+                    else if /./ {}
+                } else if /"/ {
+                    break;
+                }
+            }
+            yield string;
+        } else if /'(?:\\.|[^'])'/ {
+            // A lone ' starts a type variable, so only a closed quote is a char literal.
+            yield string;
+        } else if /(?i:-?(?:0x[\da-f_]+|0b[01_]+|0o[0-7_]+|\d+[\d_]*\.?[\d_]*|\.\d+[\d_]*)(?:e[+-]?[\d_]+)?)\>/ {
+            if /\w+/ {
+                // Invalid numeric literal
+            } else {
+                yield constant.numeric;
+            }
+        } else if /(?:if|then|else|case|of|let|in|do)\>/ {
+            yield keyword.control;
+        } else if /(?:module|where|import|qualified|as|hiding|data|type|newtype|class|instance|deriving|family|forall|foreign|default|infix|infixl|infixr)\>/ {
+            yield keyword.other;
+        } else if /(?:true|false)\>/ {
+            yield constant.language;
+        } else if /[A-Z]\w*/ {
+            yield storage.type;
+        } else if /(\w+)\s*\(/ {
+            yield $1 as method;
+        } else if /\w+/ {
+            // Gobble word chars to align the next iteration on a word boundary.
+        }
+
+        yield other;
+    }
+}
