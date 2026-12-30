@@ -40,6 +40,16 @@ pub fn markdown() {
                     if /.*/ {}
                 }
             }
+        } else if /(?i:haskell|hs)/ {
+            loop {
+                await input;
+                if /\s*```/ {
+                    return;
+                } else {
+                    haskell();
+                    if /.*/ {}
+                }
+            }
         } else if /(?i:javascript|js)/ {
             loop {
                 await input;
