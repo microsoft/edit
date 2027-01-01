@@ -2319,6 +2319,11 @@ impl TextBuffer {
     fn cut_copy(&mut self, clipboard: &mut Clipboard, cut: bool) {
         let line_copy = !self.has_selection();
         let selection = self.extract_selection(cut);
+        // There's nothing to copy on an empty last line. Leave the clipboard alone,
+        // or else its previous contents would be treated as a line copy.
+        if selection.is_empty() {
+            return;
+        }
         clipboard.write(selection);
         clipboard.write_was_line_copy(line_copy);
     }
@@ -3954,6 +3959,38 @@ mod tests {
 
         buf.paste(&clipboard, false);
         assert_round_trip(&mut buf, &initial, "line\ntaxil");
+    }
+
+    // Copying on an empty last line must not turn the previous clipboard contents into a line copy.
+    #[test]
+    fn test_copy_nothing_keeps_clipboard() {
+        for cut in [false, true] {
+            let mut buf = prep_buffer("one two\n");
+            let mut clipboard = Clipboard::default();
+
+            buf.selection_update_offset(3);
+            buf.copy(&mut clipboard);
+            assert_eq!(clipboard.read(), b"one");
+            assert!(!clipboard.is_line_copy());
+
+            buf.cursor_move_to_offset(8);
+            buf.cut_copy(&mut clipboard, cut);
+            assert_eq!(clipboard.read(), b"one");
+            assert!(!clipboard.is_line_copy());
+
+            buf.cursor_move_to_offset(7);
+            buf.paste(&clipboard, false);
+            assert_eq!(buffer_stored_bytes(&buf), b"one twoone\n");
+            assert_eq!(buf.cursor_offset(), 10);
+
+            // A line copy stays one.
+            buf.cut_copy(&mut clipboard, cut);
+            assert!(clipboard.is_line_copy());
+            buf.cursor_move_to_logical(Point { x: 0, y: CoordType::MAX });
+            buf.cut_copy(&mut clipboard, cut);
+            assert_eq!(clipboard.read(), b"one twoone\n");
+            assert!(clipboard.is_line_copy());
+        }
     }
 
     // Crossing from 9 to 10 logical lines widens the line-number margin and changes the available wrap width.
