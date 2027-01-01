@@ -6,13 +6,15 @@ pub fn yaml() {
         // Leading whitespace
     }
 
-    var indentation = off;
-
     loop {
-        if /-\s+/ {
+        var indentation = off;
+
+        if /-\s+[\w.-]+:(?:\s+|$)/ {
+            // List item with a key. The next key lines up with this one, not with the "-".
+            indentation += 2;
+        } else if /-\s+/ {
             // List item
-        }
-        if /\w+:(?:\s+|$)/ {
+        } else if /[\w.-]+:(?:\s+|$)/ {
             // Key: (Value follows)
         }
 
@@ -35,6 +37,11 @@ pub fn yaml() {
 
                 // Skip leading whitespace
                 if /\s+/ {
+                }
+
+                if /$/ {
+                    // Blank lines don't end the string.
+                    continue;
                 }
 
                 if off <= indentation {
