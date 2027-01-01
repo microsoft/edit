@@ -10,6 +10,20 @@ folded: >
   This is a
   true
   folded string.
+literal_blank_lines: |
+  # literal text
+
+  # still literal text
+after_literal_blank_lines: 42
+literal_in_list:
+  - key1: |
+      # literal text
+    key2: value2
+  - |
+    # literal text
+  - key-with-dashes: |
+      # literal text
+    key.with.dots: true
 number_int: 42
 number_float: 3.1415
 number_scientific: 1.23e45
