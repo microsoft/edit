@@ -246,9 +246,11 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
     let mut dir = None;
     let mut parse_args = true;
     let mut goto_next = false;
+    let mut plus_goto = None;
+    let mut args = env::args_os().skip(1).peekable();
 
     // The best CLI argument parser in the world.
-    for arg in env::args_os().skip(1) {
+    while let Some(arg) = args.next() {
         if parse_args {
             if arg == "--" {
                 parse_args = false;
@@ -271,6 +273,14 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
                 print_version();
                 return Ok(true);
             }
+            // A trailing "+LINE" has no file it could apply to, so it must be a filename.
+            if !goto_next
+                && args.peek().is_some()
+                && let Some(goto) = documents::parse_plus_goto(&arg)
+            {
+                plus_goto = Some(goto);
+                continue;
+            }
         }
 
         let (arg, goto) = if goto_next {
@@ -279,6 +289,7 @@ fn handle_args(state: &mut State) -> apperr::Result<bool> {
         } else {
             (Path::new(&arg), None)
         };
+        let goto = goto.or(plus_goto.take());
 
         let p = cwd.join(arg);
         let p = path::normalize(&p);
@@ -325,7 +336,7 @@ fn handle_stdin(state: &mut State) -> apperr::Result<()> {
 
 fn print_help() {
     sys::write_stdout(concat!(
-        "Usage: edit [OPTIONS] [FILE]...\n",
+        "Usage: edit [OPTIONS] [[+LINE[,CHARACTER]] FILE]...\n",
         "Options:\n",
         "    -g, --goto <FILE:LINE[:CHARACTER]>    Open a file at the specified line and character position\n",
         "    -h, --help                            Print this help message\n",

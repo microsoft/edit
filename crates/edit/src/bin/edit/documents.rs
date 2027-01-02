@@ -300,29 +300,41 @@ impl DocumentManager {
     }
 }
 
+fn parse_goto_number(s: &[u8]) -> Option<CoordType> {
+    let (negative, digits) = match s {
+        [b'-', rest @ ..] => (true, rest),
+        _ => (false, s),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+
+    let mut num: CoordType = 0;
+    for &b in digits {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        let digit = (b - b'0') as CoordType;
+        num = num.checked_mul(10)?.checked_add(digit)?;
+    }
+    Some(if negative { -num } else { num })
+}
+
+/// Parse an argument in the form of "+line" or "+line,char".
+/// Returns the [`Document::cursor_move_to_goto`] coordinates.
+pub fn parse_plus_goto(arg: &OsStr) -> Option<Point> {
+    let arg = arg.as_encoded_bytes().strip_prefix(b"+")?;
+    let (line, char) = match arg.iter().position(|&b| b == b',') {
+        // Just like with "filename:line:char", only lines can be negative.
+        Some(i) => (&arg[..i], parse_goto_number(&arg[i + 1..]).filter(|&x| x >= 0)?),
+        None => (arg, 1),
+    };
+    Some(Point { x: char, y: parse_goto_number(line)? })
+}
+
 /// Parse a filename in the form of "filename:line:char".
 /// Returns the filename and the [`Document::cursor_move_to_goto`] coordinates.
 pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
-    fn parse(s: &[u8]) -> Option<CoordType> {
-        let (negative, digits) = match s {
-            [b'-', rest @ ..] => (true, rest),
-            _ => (false, s),
-        };
-        if digits.is_empty() {
-            return None;
-        }
-
-        let mut num: CoordType = 0;
-        for &b in digits {
-            if !b.is_ascii_digit() {
-                return None;
-            }
-            let digit = (b - b'0') as CoordType;
-            num = num.checked_mul(10)?.checked_add(digit)?;
-        }
-        Some(if negative { -num } else { num })
-    }
-
     fn find_colon_rev(bytes: &[u8], offset: usize) -> Option<usize> {
         (0..offset.min(bytes.len())).rev().find(|&i| bytes[i] == b':')
     }
@@ -335,7 +347,7 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
         _ => return (path, None),
     };
 
-    let last = match parse(&bytes[colend + 1..]) {
+    let last = match parse_goto_number(&bytes[colend + 1..]) {
         Some(last) => last,
         None => return (path, None),
     };
@@ -348,7 +360,7 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
         && let Some(colbeg) = find_colon_rev(bytes, colend)
         // Same here: Don't allow empty filenames.
         && colbeg != 0
-        && let Some(first) = parse(&bytes[colbeg + 1..colend])
+        && let Some(first) = parse_goto_number(&bytes[colbeg + 1..colend])
     {
         len = colbeg;
         goto = Point { x: last, y: first };
@@ -364,6 +376,29 @@ pub fn parse_filename_goto(path: &Path) -> (&Path, Option<Point>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_plus_goto() {
+        fn parse(s: &str) -> Option<Point> {
+            parse_plus_goto(OsStr::new(s))
+        }
+
+        assert_eq!(parse("+10"), Some(Point { x: 1, y: 10 }));
+        assert_eq!(parse("+10,5"), Some(Point { x: 5, y: 10 }));
+        assert_eq!(parse("+-1"), Some(Point { x: 1, y: -1 }));
+        assert_eq!(parse("+-10,5"), Some(Point { x: 5, y: -10 }));
+        assert_eq!(parse("+10,-5"), None);
+        assert_eq!(parse("+10,"), None);
+        assert_eq!(parse("+,5"), None);
+        assert_eq!(parse("+10,5,1"), None);
+        assert_eq!(parse("+10:5"), None);
+        assert_eq!(parse("+abc"), None);
+        assert_eq!(parse("+"), None);
+        assert_eq!(parse("10"), None);
+        assert_eq!(parse("./+10"), None);
+        assert_eq!(parse(""), None);
+        assert_eq!(parse("+99999999999999999999"), None);
+    }
 
     #[test]
     fn test_parse_last_numbers() {
